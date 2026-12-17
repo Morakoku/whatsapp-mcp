@@ -1,15 +1,15 @@
-# whatsapp-mcp - Beta 0.01
+# whatsapp-mcp - Beta 0.1.1
 
 [![CI](https://github.com/Morakoku/whatsapp-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Morakoku/whatsapp-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Beta 0.01](https://img.shields.io/badge/version-0.1.0--beta-orange.svg)](CHANGELOG.md)
+[![Beta 0.1.1](https://img.shields.io/badge/version-0.1.0--beta-orange.svg)](CHANGELOG.md)
 [![Transport: stdio](https://img.shields.io/badge/transport-stdio-blue.svg)](#clients)
 [![Windows: app mode](https://img.shields.io/badge/Windows-app%20mode-0078D6.svg)](#requirements)
 [![Rust: optional engine](https://img.shields.io/badge/Rust-optional%20engine-CE422B.svg)](rust/README.md)
 
 **Standard MCP server (stdio) for WhatsApp: read chats and send messages from any agent (OpenCode, Claude Code/Desktop, Codex, Cursor...) using the account already linked on your PC - no QR, no new sessions.**
 
-> 🧪 Beta 0.01 (`0.1.0-beta`). Early version: feedback and contributors welcome.
+> 🧪 Beta 0.1.1 (`0.1.1`). Early version: feedback and contributors welcome.
 
 > 🎬 **Demo GIF: coming soon.** In the meantime, the scene script and recording guide are in [docs/DEMO.md](docs/DEMO.md).
 
@@ -156,6 +156,8 @@ Notes:
 - `wa-config.json` is read from the server's working directory; if your client supports `cwd`, point it to the folder with your config (and `audit/`).
 - To use the optional Rust engine in development, register the `.exe` with `cwd` = repo root (see [Quick start](#quick-start)).
 
+**Full catalog (Rust engine, 43 tools):** beyond the ones above it includes `wa_metrics`, `wa_reply`, `wa_forward`, `wa_delete_message`, `wa_search_in_chat`, `wa_download_media`, `wa_mark_read`, `wa_group_info`, `wa_copy_generate`, `wa_export_chat`, `wa_contact_lookup`, `wa_optout_add/list`, `wa_templates_save/list`, `wa_config_get/set`, `wa_audit_tail`, `wa_idem_clear`, `wa_health`, `wa_unread_summary`, `wa_campaign_apply` and the `waweb_*` ones (`status`, `search_messages`, `send_file`, `reply`, `mark_read`, `download_media`, `export_contacts`). Live list via `wa_help`.
+
 ## Configuration
 
 Copy `wa-config.example.json` to `wa-config.json` (git-ignored) to tune `allowlist`, `cooldownHoursPerContact`, `dailyLimitPerContact`, `quietHours`, timeouts and audit rotation.
@@ -254,4 +256,4 @@ Ideas, comments and help are welcome - see [CONTRIBUTING.md](CONTRIBUTING.md) an
 
 ---
 
-*Made with care for small, useful automation. Beta 0.01 - feedback welcome.*
+*Made with care for small, useful automation. Beta 0.1.1 - feedback welcome.*

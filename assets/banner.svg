@@ -10,5 +10,5 @@
   <circle cx="120" cy="100" r="54" fill="rgba(255,255,255,0.14)"/>
   <path d="M100 74c-5 0-9 4-9 9 0 27 23 50 50 50 5 0 9-4 9-9l-2-12-15-4-8 8c-8-5-16-13-21-21l8-8-4-15z" fill="#ffffff"/>
   <text x="215" y="96" font-family="Segoe UI, Arial, sans-serif" font-size="46" font-weight="700" fill="#ffffff">whatsapp-mcp</text>
-  <text x="215" y="138" font-family="Segoe UI, Arial, sans-serif" font-size="21" fill="#d9fbe6">Asistente MCP para WhatsApp en Windows · Beta 0.01</text>
+  <text x="215" y="138" font-family="Segoe UI, Arial, sans-serif" font-size="21" fill="#d9fbe6">Asistente MCP para WhatsApp en Windows · Beta 0.1.1</text>
 </svg>

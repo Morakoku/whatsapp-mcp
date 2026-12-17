@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "whatsapp-mcp",
   "display_name": "WhatsApp MCP",
-  "version": "0.1.0-beta",
+  "version": "0.1.1",
   "description": "Servidor MCP para WhatsApp en Windows: lee chats y envía mensajes (con confirmación, cooldown y bitácora) usando la app de escritorio o WhatsApp Web en segundo plano.",
   "author": {
     "name": "Veyra Soluciones"

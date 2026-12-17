@@ -21,7 +21,7 @@ title: whatsapp-mcp
 
 # whatsapp-mcp
 
-Asistente MCP para controlar WhatsApp en Windows desde agentes. Beta 0.01 (`0.1.0-beta`).
+Asistente MCP para controlar WhatsApp en Windows desde agentes. Beta 0.1.1 (`0.1.1`).
 
 ## Guías
 
@@ -29,7 +29,7 @@ Asistente MCP para controlar WhatsApp en Windows desde agentes. Beta 0.01 (`0.1.
 - [Campañas de reactivación](CAMPANAS.md)
 - [GIF demostrativo](DEMO.md)
 - [Ideas de contribución](IDEAS-CONTRIBUCION.md)
-- [Release 0.1.0-beta](RELEASE-0.1.0-beta.md)
+- [Release 0.1.1](RELEASE-0.1.1.md)
 - [Tutorial en video](TUTORIAL-VIDEO.md)
 - [WhatsApp Business: pago vs gratis](WHATSAPP-BUSINESS-PAGO-VS-GRATIS.md)
 

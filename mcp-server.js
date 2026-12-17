@@ -26,7 +26,7 @@ const AUDIT_DIR = path.join(__dirname, 'audit');
 const STATE_FILE = path.join(AUDIT_DIR, 'wa-state.json');
 const CONFIG_FILE = path.join(__dirname, 'wa-config.json');
 const MEDIA_DIR = path.join(__dirname, 'media');
-const SERVER = { name: 'whatsapp-mcp', version: '0.1.0-beta' };
+const SERVER = { name: 'whatsapp-mcp', version: '0.1.1' };
 
 const DEFAULTS = {
   allowlist: [],                 // vacía = permitir cualquier contacto

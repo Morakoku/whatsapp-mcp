@@ -32,7 +32,7 @@ Guion para un video corto que presente whatsapp-mcp de punta a punta. Está pens
 
 > «¿Y si tu agente pudiera leer y escribir en el WhatsApp que ya tienes abierto? Sin QR, sin otra sesión. Esto es whatsapp-mcp.»
 
-**Texto en pantalla:** `whatsapp-mcp · Beta 0.01`.
+**Texto en pantalla:** `whatsapp-mcp · Beta 0.1.1`.
 
 ---
 
@@ -136,13 +136,13 @@ Servidor: MCP estándar (stdio, npm) · motor Rust opcional en rust/
 
 **Narración:**
 
-> «Es la Beta 0.01: si algo falla, cuéntamelo en un issue. El repo es Morakoku slash whatsapp-mcp, la licencia es MIT y hay un montón de ideas para contribuir. ¡Gracias por ver!»
+> «Es la Beta 0.1.1: si algo falla, cuéntamelo en un issue. El repo es Morakoku slash whatsapp-mcp, la licencia es MIT y hay un montón de ideas para contribuir. ¡Gracias por ver!»
 
 **Texto en pantalla:**
 
 ```
 github.com/Morakoku/whatsapp-mcp
-MIT · Beta 0.01 · issues bienvenidos
+MIT · Beta 0.1.1 · issues bienvenidos
 ```
 
 ---
