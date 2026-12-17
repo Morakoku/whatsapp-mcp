@@ -1,28 +1,48 @@
-<#
+﻿<#
   wa.ps1 - Asistente propio para controlar WhatsApp (app de escritorio / WebView2) en Windows por UI Automation.
   Uso:
-    wa.ps1 openapp
-    wa.ps1 chats [-Limit 40] [-Offset 0]
-    wa.ps1 search -To "texto"
+    wa.ps1 openapp  [-WindowName "Otra cuenta"]
+    wa.ps1 chats    [-Limit 40] [-Offset 0] [-Archived]
+    wa.ps1 search   -To "texto"
     wa.ps1 status
-    wa.ps1 open  -To "@contacto"
-    wa.ps1 read  -To "@contacto" -Last 12
-    wa.ps1 send  -To "@contacto" -Text "Hola" [-DryRun]
-    wa.ps1 file  -To "@contacto" -Path "C:\ruta\doc.pdf" -Caption "Adjunto documento" [-DryRun]
+    wa.ps1 open     -To "@contacto"
+    wa.ps1 read     -To "@contacto" [-Last 12] [-Scroll 3]
+    wa.ps1 send     -To "@contacto" -Text "Hola" [-DryRun]
+    wa.ps1 file     -To "@contacto" -Path "C:\ruta\doc.pdf" [-Caption "Adjunto documento"] [-DryRun]
+    wa.ps1 searchchat -To "@contacto" -Text "factura"
+    wa.ps1 markread -To "@contacto"
+    wa.ps1 groupinfo -To "@grupo"
+    wa.ps1 reply    -To "@contacto" -Text "respuesta" [-DryRun]
+    wa.ps1 forward  -To "@origen" -Target "@destino"
+    wa.ps1 delete   -To "@contacto" -ConfirmDelete
+    wa.ps1 downloadmedia -To "@contacto"
+  Notas:
+    - DryRun del composer (send/reply): escribe el texto en la caja, verifica que quedó y lo borra sin enviar.
+    - file -DryRun: prepara el adjunto (y el caption) y lo descarta con Esc sin enviar.
+    - -WindowName elige otra ventana de WhatsApp (multicuenta) por coincidencia en el título.
+    - -Archived (chats): abre la bandeja de archivados, la lee y vuelve.
+    - -Scroll N (read): sube N páginas la conversación antes de leer (historial).
+    - Rate limit local: mínimo 1,5 s entre acciones UI (timestamp en archivo temporal).
+    - Auto-recuperación: si algo falla a mitad de una acción, se re-localiza la ventana y se reintenta una vez.
   Controla la sesión YA vinculada de este PC, sin QR.
 #>
 param(
   [Parameter(Position = 0)]
-  [ValidateSet('chats', 'open', 'openapp', 'read', 'dump', 'search', 'status', 'send', 'file')]
+  [ValidateSet('chats', 'open', 'openapp', 'read', 'dump', 'search', 'status', 'send', 'file', 'searchchat', 'markread', 'groupinfo', 'reply', 'forward', 'delete', 'downloadmedia')]
   [string]$Command = 'chats',
   [string]$To,
   [string]$Text,
   [string]$Path,
   [string]$Caption = '',
+  [string]$Target,
+  [string]$WindowName,
   [switch]$DryRun,
+  [switch]$Archived,
+  [switch]$ConfirmDelete,
   [int]$Last = 12,
   [int]$Limit = 40,
-  [int]$Offset = 0
+  [int]$Offset = 0,
+  [int]$Scroll = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,12 +60,18 @@ public class WaMouse {
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, IntPtr e);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
-  public const uint LEFTDOWN = 0x02, LEFTUP = 0x04;
+  public const uint LEFTDOWN = 0x02, LEFTUP = 0x04, RIGHTDOWN = 0x08, RIGHTUP = 0x10;
   public static void Click(int x, int y) {
     SetCursorPos(x, y);
     mouse_event(LEFTDOWN, 0, 0, 0, IntPtr.Zero);
     System.Threading.Thread.Sleep(60);
     mouse_event(LEFTUP, 0, 0, 0, IntPtr.Zero);
+  }
+  public static void RightClick(int x, int y) {
+    SetCursorPos(x, y);
+    mouse_event(RIGHTDOWN, 0, 0, 0, IntPtr.Zero);
+    System.Threading.Thread.Sleep(60);
+    mouse_event(RIGHTUP, 0, 0, 0, IntPtr.Zero);
   }
   public static void Focus(IntPtr h) { ShowWindow(h, 9); SetForegroundWindow(h); }
 }
@@ -56,40 +82,147 @@ $AE = [System.Windows.Automation.AutomationElement]
 $TS = [System.Windows.Automation.TreeScope]
 $CT = [System.Windows.Automation.ControlType]
 
-function Get-WaWindow {
+# Nombres genéricos del header del chat que no identifican al contacto.
+$script:GenericHeaderNames = @(
+  'Search', 'Buscar', 'Menu', 'Menú', 'Video call', 'Llamada de vídeo', 'Voice call', 'Llamada de voz',
+  'Back', 'Atrás', 'Attach', 'Adjuntar', 'Emoji', 'Sticker', 'Stickers', 'Send', 'Enviar',
+  'Microphone', 'Micrófono', 'New chat', 'Nuevo chat', 'Profile photo', 'Foto de perfil',
+  'Communities', 'Comunidades', 'Status', 'Estados', 'Channels', 'Canales', 'Settings', 'Ajustes',
+  'Archived', 'Archivados', 'Close', 'Cerrar', 'Dismiss', 'Descartar', 'More options', 'Más opciones',
+  'Add participant', 'Añadir participante', 'Group info', 'Información del grupo', 'Forward', 'Reenviar',
+  'Reply', 'Responder', 'Delete', 'Eliminar', 'Download', 'Descargar', 'Chat', 'Conversation', 'Conversación', 'WhatsApp'
+)
+
+# Estados de recibo que WhatsApp expone como grupo aparte.
+$script:StatusRx = '^(Delivered|Read|Sent|Seen|Entregado|Leído|Enviado)$'
+
+$script:WaWin = $null
+
+# ------------------- Infraestructura -------------------
+
+# Rate limit local: mínimo 1,5 s entre acciones UI, compartido entre procesos vía archivo temporal.
+function Invoke-RateLimit {
+  $minMs = 1500
+  $tmp = $env:TEMP
+  if (-not $tmp) { $tmp = [System.IO.Path]::GetTempPath() }
+  $file = Join-Path $tmp 'wa-ui-ratelimit.txt'
+  try {
+    if (Test-Path $file) {
+      $raw = ((Get-Content $file -Raw) + '').Trim()
+      $ticks = 0
+      try { $ticks = [long]$raw } catch { $ticks = 0 }
+      if ($ticks -gt 0) {
+        $last = [DateTime]::new($ticks, [DateTimeKind]::Utc)
+        $elapsed = ([DateTime]::UtcNow - $last).TotalMilliseconds
+        if ($elapsed -ge 0 -and $elapsed -lt $minMs) { Start-Sleep -Milliseconds ([int]($minMs - $elapsed)) }
+      }
+    }
+  } catch { }
+  try { [DateTime]::UtcNow.Ticks.ToString() | Set-Content -Path $file -Encoding Ascii } catch { }
+}
+
+function Send-Keys([string]$Keys) {
+  Invoke-RateLimit
+  [System.Windows.Forms.SendKeys]::SendWait($Keys)
+}
+
+function Get-WaCandidates {
   $wins = $AE::RootElement.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)
   $candidates = @()
   foreach ($w in $wins) {
-    $n = $w.Current.Name
-    if (-not $n) { continue }
-    if ($n -notmatch 'WhatsApp') { continue }
-    $p = Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue
-    $proc = ''
-    if ($p) { $proc = $p.ProcessName }
-    $candidates += [pscustomobject]@{ Win = $w; Proc = $proc }
+    try {
+      $n = $w.Current.Name
+      if (-not $n) { continue }
+      if ($n -notmatch 'WhatsApp') { continue }
+      $p = Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue
+      $proc = ''
+      if ($p) { $proc = $p.ProcessName }
+      $candidates += [pscustomobject]@{ Win = $w; Proc = $proc }
+    } catch { }
   }
-  if ($candidates.Count -eq 0) { return $null }
-  # Preferir el contenido real: WebView2 de la app de escritorio
-  foreach ($c in $candidates) { if ($c.Proc -eq 'msedgewebview2') { return $c.Win } }
-  foreach ($c in $candidates) { if ($c.Proc -eq 'WhatsApp.Root') { return $c.Win } }
-  foreach ($c in $candidates) { if ($c.Proc -eq 'msedge') { return $c.Win } }
-  return $candidates[0].Win
+  return $candidates
+}
+
+# Preferir el contenido real: WebView2 de la app de escritorio.
+function Select-WaWindow($candidates) {
+  if (-not $candidates) { return $null }
+  $list = @($candidates)
+  if ($list.Count -eq 0) { return $null }
+  foreach ($c in $list) { if ($c.Proc -eq 'msedgewebview2') { return $c.Win } }
+  foreach ($c in $list) { if ($c.Proc -eq 'WhatsApp.Root') { return $c.Win } }
+  foreach ($c in $list) { if ($c.Proc -eq 'msedge') { return $c.Win } }
+  return $list[0].Win
+}
+
+function Find-WaWindowOnce {
+  $all = @(Get-WaCandidates)
+  if ($all.Count -eq 0) { return $null }
+  if ($WindowName) {
+    $nameLike = $WindowName
+    $match = @($all | Where-Object { $_.Win.Current.Name -like "*$nameLike*" })
+    if ($match.Count -eq 0) { return $null }
+    return (Select-WaWindow $match)
+  }
+  return (Select-WaWindow $all)
+}
+
+# Compatibilidad con el nombre anterior.
+function Get-WaWindow { return Find-WaWindowOnce }
+
+# Respaldo para instalaciones Win32 (cuando la app de Store no está o no arranca).
+function Start-WaAppWin32 {
+  $cands = @()
+  $cands += (Join-Path $env:LOCALAPPDATA 'WhatsApp\WhatsApp.exe')
+  $cands += (Join-Path $env:LOCALAPPDATA 'Programs\WhatsApp\WhatsApp.exe')
+  $cands += 'C:\Program Files\WhatsApp\WhatsApp.exe'
+  $cands += 'C:\Program Files (x86)\WhatsApp\WhatsApp.exe'
+  try {
+    $glob = Join-Path $env:LOCALAPPDATA 'WhatsApp\app-*\WhatsApp.exe'
+    $cands += @(Get-ChildItem -Path $glob -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | ForEach-Object { $_.FullName })
+  } catch { }
+  foreach ($c in $cands) {
+    if ($c -and (Test-Path $c)) {
+      Start-Process -FilePath $c | Out-Null
+      return $c
+    }
+  }
+  return $null
 }
 
 function Ensure-WaWindow {
-  $w = Get-WaWindow
-  if (-not $w) {
-    $appId = '5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App'
-    Start-Process -FilePath 'explorer.exe' -ArgumentList "shell:AppsFolder\$appId" | Out-Null
-    for ($i = 0; $i -lt 40; $i++) {
-      Start-Sleep -Milliseconds 750
-      $w = Get-WaWindow
-      if ($w) { break }
-    }
-    Start-Sleep -Milliseconds 2500
+  $w = Find-WaWindowOnce
+  if ($w) { return $w }
+  $existing = @(Get-WaCandidates)
+  if ($WindowName -and $existing.Count -gt 0) {
+    $names = ($existing | ForEach-Object { $_.Win.Current.Name }) -join ' | '
+    throw "No hay ventana de WhatsApp que coincida con -WindowName '$WindowName'. Ventanas abiertas: $names"
   }
-  if (-not $w) { throw 'No se pudo abrir la app de WhatsApp.' }
-  return $w
+  # 1) App instalada desde la Store
+  $storeStarted = $false
+  try {
+    Start-Process -FilePath 'explorer.exe' -ArgumentList 'shell:AppsFolder\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App' -ErrorAction Stop | Out-Null
+    $storeStarted = $true
+  } catch { $storeStarted = $false }
+  if ($storeStarted) {
+    for ($i = 0; $i -lt 16; $i++) {
+      Start-Sleep -Milliseconds 750
+      $w = Find-WaWindowOnce
+      if ($w) { Start-Sleep -Milliseconds 2500; return $w }
+    }
+  }
+  # 2) Respaldo: instalación Win32 en rutas típicas
+  $w = Find-WaWindowOnce
+  if ($w) { return $w }
+  $exe = Start-WaAppWin32
+  if ($exe) {
+    Write-Warning "La app de Store no respondió; se inició la instalación Win32: $exe"
+    for ($i = 0; $i -lt 16; $i++) {
+      Start-Sleep -Milliseconds 750
+      $w = Find-WaWindowOnce
+      if ($w) { Start-Sleep -Milliseconds 2500; return $w }
+    }
+  }
+  throw 'No se pudo abrir la app de WhatsApp (ni Store ni Win32).'
 }
 
 function Activate-Wa($w) {
@@ -113,14 +246,53 @@ function Find-All-By($parent, $controlType) {
 }
 
 function Find-Prefix($parent, $prefixes, $controlType) {
-  $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $controlType)
+  if ($controlType) {
+    $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $controlType)
+  } else {
+    $cond = [System.Windows.Automation.Condition]::TrueCondition
+  }
   $els = $parent.FindAll($TS::Descendants, $cond)
   foreach ($e in $els) {
-    $n = $e.Current.Name
-    if (-not $n) { continue }
-    foreach ($p in $prefixes) { if ($n.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase)) { return $e } }
+    try {
+      $n = $e.Current.Name
+      if (-not $n) { continue }
+      foreach ($p in $prefixes) { if ($n.StartsWith($p, [System.StringComparison]::OrdinalIgnoreCase)) { return $e } }
+    } catch { }
   }
   return $null
+}
+
+# Normaliza para comparar nombres: sin acentos, sin espacios, minúsculas.
+function Normalize-Name([string]$s) {
+  if (-not $s) { return '' }
+  $text = $s
+  try {
+    $formD = $s.Normalize([System.Text.NormalizationForm]::FormD)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $formD.ToCharArray()) {
+      if ([System.Globalization.CharUnicodeInfo]::GetUnicodeCategory($ch) -ne [System.Globalization.UnicodeCategory]::NonSpacingMark) { [void]$sb.Append($ch) }
+    }
+    $text = $sb.ToString()
+  } catch { }
+  return (($text -replace '[\s\u00A0]', '').ToLowerInvariant())
+}
+
+# ¿El texto contiene el contacto esperado? Compara también solo dígitos para teléfonos.
+function Test-NameMatch([string]$Haystack, [string]$Needle) {
+  $h = Normalize-Name $Haystack
+  $n = Normalize-Name ($Needle -replace '^@', '')
+  if (-not $h -or -not $n) { return $false }
+  if ($h.Contains($n)) { return $true }
+  if ($h.Length -ge 4 -and $n.Contains($h)) { return $true }
+  $dn = ($n -replace '\D', '')
+  $dh = ($h -replace '\D', '')
+  if ($dn.Length -ge 6 -and $dh.Contains($dn)) { return $true }
+  # Teléfono escrito sin código de país: comparar los últimos 8 dígitos
+  if ($dn.Length -ge 8 -and $dh.Length -ge 8) {
+    $tail = $dn.Substring($dn.Length - 8)
+    if ($dh.EndsWith($tail)) { return $true }
+  }
+  return $false
 }
 
 function Set-ElementText($el, $value) {
@@ -131,10 +303,11 @@ function Set-ElementText($el, $value) {
       Start-Sleep -Milliseconds 150
       $back = ''
       try { $back = $el.GetCurrentPropertyValue([System.Windows.Automation.ValuePattern]::ValueProperty) } catch { }
-      if ($back -and $back.Trim() -eq $value.Trim()) { return 'value' }
+      if ($back -and $back.Trim() -eq ([string]$value).Trim()) { return 'value' }
     } catch { }
   }
   # Respaldo: foco + teclas reales (limpia lo que haya y escribe)
+  Invoke-RateLimit
   $el.SetFocus()
   Start-Sleep -Milliseconds 200
   [System.Windows.Forms.SendKeys]::SendWait('^a')
@@ -146,6 +319,7 @@ function Set-ElementText($el, $value) {
 }
 
 function Click-Element($el) {
+  Invoke-RateLimit
   $ip = $null
   if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) { $ip.Invoke(); return 'invoke' }
   $sp = $null
@@ -172,8 +346,10 @@ function Get-SearchEdit($win) {
   # Fallback: el Edit de la esquina superior izquierda (el buscador pierde el Name cuando tiene texto)
   $edits = Find-All-By $win $CT::Edit
   foreach ($e in $edits) {
-    $r = $e.Current.BoundingRectangle
-    if ($r.X -lt 400 -and $r.Y -lt 300) { return $e }
+    try {
+      $r = $e.Current.BoundingRectangle
+      if ($r.X -lt 400 -and $r.Y -lt 300) { return $e }
+    } catch { }
   }
   return $null
 }
@@ -192,16 +368,18 @@ function Get-ChatRows($win) {
   $seen = @{}
   $out = @()
   foreach ($row in $rows) {
-    $n = $row.Current.Name
-    if (-not $n) { continue }
-    $n = $n -replace '^(Ver estado|View status)\s+', ''
-    $n = $n -replace '^\d+\s+(mensajes? no leídos?|mensajes? sin leer|unread messages?)\s+', ''
-    $n = $n -replace '\s+\d{1,2}:\d{2}\s*([ap]\.?\s?m\.?)?$', ''
-    $n = ($n -replace '\s+', ' ').Trim()
-    if (-not $n -or $n -match '^(Pinned chat|Se fijó el chat\.)$') { continue }
-    if ($seen.ContainsKey($n)) { continue }
-    $seen[$n] = 1
-    $out += $n
+    try {
+      $n = $row.Current.Name
+      if (-not $n) { continue }
+      $n = $n -replace '^(Ver estado|View status)\s+', ''
+      $n = $n -replace '^\d+\s+(mensajes? no leídos?|mensajes? sin leer|unread messages?)\s+', ''
+      $n = $n -replace '\s+\d{1,2}:\d{2}\s*([ap]\.?\s?m\.?)?$', ''
+      $n = ($n -replace '\s+', ' ').Trim()
+      if (-not $n -or $n -match '^(Pinned chat|Se fijó el chat\.)$') { continue }
+      if ($seen.ContainsKey($n)) { continue }
+      $seen[$n] = 1
+      $out += $n
+    } catch { }
   }
   return $out
 }
@@ -210,190 +388,864 @@ function Get-MessageEdit($win) {
   return Find-Prefix $win @('Type a message', 'Escribir un mensaje') $CT::Edit
 }
 
-function Open-Chat($win, $contact) {
-  if (-not $contact) { throw 'Falta -To (contacto o número).' }
-  $search = Get-SearchEdit $win
-  if (-not $search) { throw 'No se encontró el buscador de chats.' }
-  $search.SetFocus()
-  Start-Sleep -Milliseconds 300
-  Set-ElementText $search $contact | Out-Null
-  Start-Sleep -Milliseconds 2200
-  [System.Windows.Forms.SendKeys]::SendWait('{DOWN}')
-  Start-Sleep -Milliseconds 300
-  [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-  Start-Sleep -Milliseconds 2200
-  # Verificación: la caja de mensaje debe nombrar al contacto esperado
-  $edit = Get-MessageEdit $win
-  if ($edit) {
-    $label = $edit.Current.Name
-    $token = (($contact -replace '^@', '') -replace '\s', '')
-    if ($label -and $token) {
-      $labelNorm = ($label -replace '\s', '')
-      $digitsTok = $token -replace '\D', ''
-      $digitsLbl = $labelNorm -replace '\D', ''
-      $ok = $labelNorm.IndexOf($token, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
-      if (-not $ok -and $digitsTok.Length -ge 6) { $ok = $digitsLbl.Contains($digitsTok) }
-      if (-not $ok) { throw "El chat abierto no parece ser '$contact' (caja: '$label')." }
+# ------------------- Header del chat -------------------
+
+function Get-HeaderNames($win) {
+  $names = New-Object System.Collections.Generic.List[string]
+  $all = $win.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  foreach ($e in $all) {
+    try {
+      $r = $e.Current.BoundingRectangle
+      if ($r.Width -le 0) { continue }
+      if ($r.Y -gt 120 -or $r.X -lt 400) { continue }
+      $n = $e.Current.Name
+      if (-not $n) { continue }
+      $n = ($n -replace '\s+', ' ').Trim()
+      if ($n.Length -gt 80) { continue }
+      $ctp = $e.Current.ControlType.ProgrammaticName
+      if ($ctp -notmatch 'Button|Text|Heading|Group|Pane|ListItem|Image|Hyperlink') { continue }
+      if ($script:GenericHeaderNames -contains $n) { continue }
+      if ($n -match '(?i)header|encabezado|toolbar|barra de herramientas') { continue }
+      if ($n -match '^\d{1,2}:\d{2}') { continue }
+      # Presencia / estado / contadores no identifican al contacto
+      if ($n -match '(?i)^(online$|en línea$|escribiendo|typing|last seen|última vez|visto por|hace \d+|today at|hoy a las|yesterday$|ayer$|\d+\s+(participants?|participantes?)|muted$|silenciado$|click to|haz clic)') { continue }
+      if (-not $names.Contains($n)) { [void]$names.Add($n) }
+    } catch { }
+  }
+  return $names
+}
+
+# Devuelve State = ok | mismatch | unknown y los nombres vistos.
+function Test-ChatHeader($win, $contact) {
+  $names = @(Get-HeaderNames $win)
+  if ($names.Count -eq 0) { return [pscustomobject]@{ State = 'unknown'; Names = @() } }
+  foreach ($n in $names) {
+    if (Test-NameMatch $n $contact) { return [pscustomobject]@{ State = 'ok'; Names = $names } }
+  }
+  return [pscustomobject]@{ State = 'mismatch'; Names = $names }
+}
+
+function Find-HeaderButton($win, $names) {
+  $buttons = Find-All-By $win $CT::Button
+  foreach ($b in $buttons) {
+    try {
+      $r = $b.Current.BoundingRectangle
+      if ($r.Width -le 0 -or $r.Y -gt 120 -or $r.X -lt 400) { continue }
+      $n = $b.Current.Name
+      if (-not $n) { continue }
+      foreach ($want in $names) {
+        if ($n -eq $want -or $n.StartsWith($want, [System.StringComparison]::OrdinalIgnoreCase)) { return $b }
+      }
+    } catch { }
+  }
+  return $null
+}
+
+# El bloque más ancho del header que no es un botón genérico: suele ser el contacto/grupo.
+function Get-HeaderMainElement($win) {
+  $best = $null
+  $bestW = 0
+  $all = $win.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  foreach ($e in $all) {
+    try {
+      $r = $e.Current.BoundingRectangle
+      if ($r.Width -le 0 -or $r.Y -gt 120 -or $r.X -lt 400) { continue }
+      $n = $e.Current.Name
+      if (-not $n) { continue }
+      if ($script:GenericHeaderNames -contains $n) { continue }
+      $ctp = $e.Current.ControlType.ProgrammaticName
+      if ($ctp -notmatch 'Button|Group|Pane|Text|Heading') { continue }
+      if ($r.Width -gt $bestW) { $best = $e; $bestW = $r.Width }
+    } catch { }
+  }
+  return $best
+}
+
+# ------------------- Modales / recuperación -------------------
+
+# Cierra banners o modales con botón Dismiss/Cerrar/Close/Descartar (máximo 2, con try/catch).
+function Close-WaModals($win) {
+  $closed = 0
+  for ($i = 0; $i -lt 2; $i++) {
+    $btn = $null
+    foreach ($lbl in @('Dismiss', 'Descartar', 'Cerrar', 'Close')) {
+      try { $b = Find-By $win $lbl $CT::Button; if ($b) { $btn = $b; break } } catch { }
+    }
+    if (-not $btn) {
+      try { $btn = Find-Prefix $win @('Dismiss', 'Descartar') $CT::Button } catch { }
+    }
+    if (-not $btn) { break }
+    try {
+      $r = $btn.Current.BoundingRectangle
+      if ($r.Width -le 0) { break }
+      Click-Element $btn | Out-Null
+      $closed++
+      Start-Sleep -Milliseconds 500
+    } catch { break }
+  }
+  return $closed
+}
+
+# Ejecuta la acción y, si falla a mitad, re-localiza la ventana y reintenta una vez.
+function Invoke-WithRecovery([string]$What, [scriptblock]$Action, [int]$Retries = 1) {
+  $attempt = 0
+  while ($true) {
+    try {
+      & $Action
+      return
+    } catch {
+      $attempt++
+      if ($attempt -gt $Retries) { throw }
+      Write-Warning "'$What' falló: $($_.Exception.Message)"
+      Write-Warning "Re-localizando WhatsApp y reintentando ($attempt/$Retries)..."
+      Start-Sleep -Milliseconds 800
+      try {
+        $script:WaWin = Ensure-WaWindow
+        Activate-Wa $script:WaWin
+        [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+        [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+        Close-WaModals $script:WaWin | Out-Null
+      } catch {
+        throw "No se pudo recuperar la ventana de WhatsApp: $($_.Exception.Message)"
+      }
     }
   }
 }
 
+# ------------------- Mensajes -------------------
+
+function Get-MessageGroups($win) {
+  $groups = Find-All-By $win $CT::Group
+  $out = @()
+  foreach ($g in $groups) {
+    try {
+      $n = $g.Current.Name
+      $r = $g.Current.BoundingRectangle
+      if (-not $n -or $r.Width -le 0) { continue }
+      if ($r.X -lt 400) { continue }
+      $n = ($n -replace '\s+', ' ').Trim()
+      $isStatus = $n -match $script:StatusRx
+      if (-not $isStatus) {
+        if ($n -notmatch '\d{1,2}:\d{2}') { continue }
+        # Contenedores que agrupan varios mensajes (más de 2 horas en el nombre)
+        if ([regex]::Matches($n, '\d{1,2}:\d{2}').Count -gt 2) { continue }
+      }
+      $out += [pscustomobject]@{ Name = $n; Y = [int]$r.Y; X = [int]$r.X; W = [int]$r.Width; H = [int]$r.Height; Rect = $r; El = $g }
+    } catch { }
+  }
+  return @($out | Sort-Object Y)
+}
+
+function Get-LastMessageGroup($win) {
+  $groups = @(Get-MessageGroups $win)
+  for ($i = $groups.Count - 1; $i -ge 0; $i--) {
+    if ($groups[$i].Name -match $script:StatusRx) { continue }
+    return $groups[$i]
+  }
+  return $null
+}
+
+# Mensajes legibles con estado de recibo adjunto cuando existe.
+function Get-ReadableMessages($win) {
+  $msgs = @(Get-MessageGroups $win)
+  $ordered = @()
+  $key = @{}
+  $lastMsg = $null
+  foreach ($m in $msgs) {
+    if ($m.Name -match $script:StatusRx) {
+      if ($lastMsg) { $lastMsg.Status = $m.Name }
+      continue
+    }
+    $k = "$($m.Name)|$($m.Y)"
+    if ($key.ContainsKey($k)) { continue }
+    $key[$k] = 1
+    $lastMsg = [pscustomobject]@{ Name = $m.Name; Y = $m.Y; Status = '' }
+    $ordered += $lastMsg
+  }
+  return $ordered
+}
+
+# Punto dentro de la burbuja del mensaje (el descendiente con nombre más grande que la fila).
+function Get-MessageHitPoint($g) {
+  $best = $null
+  $bestArea = 0
+  try {
+    $desc = $g.El.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+    foreach ($d in $desc) {
+      try {
+        $r = $d.Current.BoundingRectangle
+        if ($r.Width -lt 40 -or $r.Height -lt 12) { continue }
+        if ($r.Width -ge ($g.W - 5)) { continue }
+        if (-not $d.Current.Name) { continue }
+        $area = $r.Width * $r.Height
+        if ($area -gt $bestArea) { $best = $r; $bestArea = $area }
+      } catch { }
+    }
+  } catch { }
+  if ($best) { return $best }
+  return $g.Rect
+}
+
+# ------------------- Abrir chat -------------------
+
+function Open-Chat($win, $contact) {
+  if (-not $contact) { throw 'Falta -To (contacto o número).' }
+  # Variantes de búsqueda: tal cual y sin el @ inicial
+  $queries = @($contact)
+  $stripped = $contact -replace '^@', ''
+  if ($stripped -ne $contact) { $queries += $stripped }
+  $delays = @(0, 250, 500, 1000)  # backoff exponencial entre intentos
+  $lastErr = $null
+  for ($attempt = 0; $attempt -lt $delays.Count; $attempt++) {
+    if ($delays[$attempt] -gt 0) { Start-Sleep -Milliseconds $delays[$attempt] }
+    try {
+      Invoke-RateLimit
+      $q = $queries[$attempt % $queries.Count]
+      $search = Get-SearchEdit $win
+      if (-not $search) { throw 'No se encontró el buscador de chats.' }
+      $search.SetFocus()
+      Start-Sleep -Milliseconds 250
+      Set-ElementText $search $q | Out-Null
+      # Esperar a que aparezca un resultado que mencione al contacto
+      $row = Wait-Until -TimeoutMs 6000 {
+        $rows = Find-All-By $win $CT::DataItem
+        foreach ($r in $rows) {
+          try { if (Test-NameMatch $r.Current.Name $contact) { return $r } } catch { }
+        }
+        return $null
+      }
+      if (-not $row) { throw "No apareció ningún resultado para '$contact' en el buscador." }
+      [System.Windows.Forms.SendKeys]::SendWait('{DOWN}')
+      Start-Sleep -Milliseconds 250
+      [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+      # Esperar la caja de mensaje del chat
+      $edit = Wait-Until -TimeoutMs 8000 { Get-MessageEdit $win }
+      if (-not $edit) { throw 'No se abrió la caja de mensaje del chat.' }
+      Start-Sleep -Milliseconds 400
+      # Verificación 1: la caja de mensaje (si nombra al contacto)
+      $boxState = 'unknown'
+      $label = ''
+      try { $label = $edit.Current.Name } catch { }
+      if ($label) {
+        $rest = $label -replace '^(Type a message|Escribir un mensaje)', ''
+        $rest = ($rest -replace '(?i)^\s*(to|a|para)\s+', '').Trim()
+        if ($rest) {
+          if (Test-NameMatch $rest $contact) { $boxState = 'ok' } else { $boxState = 'mismatch' }
+        }
+      }
+      # Verificación 2: encabezado del chat
+      $hdr = Test-ChatHeader $win $contact
+      if ($boxState -eq 'mismatch' -or $hdr.State -eq 'mismatch') {
+        $hdrNames = ($hdr.Names -join ' | ')
+        throw "El chat abierto no parece ser '$contact' (caja: '$label'; header: '$hdrNames')."
+      }
+      return
+    } catch {
+      $lastErr = $_
+      try { $s = Get-SearchEdit $win; if ($s) { Set-ElementText $s '' | Out-Null } } catch { }
+      # Si la ventana desapareció, no seguir: que el wrapper de recuperación re-localice.
+      $alive = @(Get-WaCandidates)
+      if ($alive.Count -eq 0) { throw }
+    }
+  }
+  throw $lastErr
+}
+
+# ------------------- Desplazar el historial -------------------
+
+function Scroll-ChatUp($win, [int]$Pages) {
+  if ($Pages -le 0) { return }
+  # 1) ScrollPattern sobre el mayor elemento desplazable del área de chat
+  $bestSp = $null
+  $bestArea = 0
+  $all = $win.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  foreach ($e in $all) {
+    try {
+      $sp = $null
+      if (-not $e.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$sp)) { continue }
+      if (-not $sp.Current.VerticallyScrollable) { continue }
+      $r = $e.Current.BoundingRectangle
+      if ($r.Width -le 0 -or $r.X -lt 350) { continue }
+      $area = $r.Width * $r.Height
+      if ($area -gt $bestArea) { $bestSp = $sp; $bestArea = $area }
+    } catch { }
+  }
+  if ($bestSp) {
+    for ($i = 0; $i -lt $Pages; $i++) {
+      try { $bestSp.Scroll([System.Windows.Automation.ScrollAmount]::NoAmount, [System.Windows.Automation.ScrollAmount]::LargeDecrement) } catch { break }
+      Start-Sleep -Milliseconds 450
+    }
+    return 'scroll'
+  }
+  # 2) Respaldo: PageUp con el foco en la caja de mensaje
+  $edit = Get-MessageEdit $win
+  if ($edit) {
+    $edit.SetFocus()
+    for ($i = 0; $i -lt $Pages; $i++) { Send-Keys '{PGUP}' }
+    return 'pageup'
+  }
+  throw 'No se pudo desplazar la conversación hacia arriba.'
+}
+
+# ------------------- Buscar dentro del chat -------------------
+
+function Search-InChat($win, [string]$Query, [int]$MaxResults = 40) {
+  if (-not $Query) { throw 'Falta -Text (texto a buscar dentro del chat).' }
+  $btn = Find-HeaderButton $win @('Search', 'Buscar')
+  if (-not $btn) { throw 'No se encontró la lupa (Search) del header del chat.' }
+  Click-Element $btn | Out-Null
+  $box = Wait-Until -TimeoutMs 5000 {
+    $edits = Find-All-By $win $CT::Edit
+    foreach ($e in $edits) {
+      try {
+        $r = $e.Current.BoundingRectangle
+        if ($r.Width -le 0 -or $r.Y -gt 150 -or $r.X -lt 350) { continue }
+        return $e
+      } catch { }
+    }
+    return $null
+  }
+  if (-not $box) { throw 'No apareció el buscador dentro del chat.' }
+  $box.SetFocus()
+  Start-Sleep -Milliseconds 200
+  Set-ElementText $box $Query | Out-Null
+  # Esperar resultados (ListItems/DataItems/Groups del área de chat)
+  $results = Wait-Until -TimeoutMs 4000 {
+    $list = @()
+    foreach ($t in @($CT::ListItem, $CT::DataItem, $CT::Group)) {
+      $els = Find-All-By $win $t
+      foreach ($e in $els) {
+        try {
+          $r = $e.Current.BoundingRectangle
+          $n = $e.Current.Name
+          if (-not $n -or $r.Width -le 0 -or $r.X -lt 350 -or $r.Y -lt 120) { continue }
+          $n = ($n -replace '\s+', ' ').Trim()
+          if ($n.Length -gt 300) { continue }
+          $list += [pscustomobject]@{ Name = $n; Y = [int]$r.Y }
+        } catch { }
+      }
+    }
+    if ($list.Count -gt 0) { return $list } else { return $null }
+  }
+  # Cerrar la búsqueda
+  try { Send-Keys '{ESC}' } catch { }
+  Start-Sleep -Milliseconds 250
+  $still = $null
+  try {
+    $edits = Find-All-By $win $CT::Edit
+    foreach ($e in $edits) {
+      try { if ($e.Current.BoundingRectangle.Y -le 150) { $still = $e; break } } catch { }
+    }
+  } catch { }
+  if ($still) { try { Send-Keys '{ESC}' } catch { } }
+  if (-not $results) { Write-Output "(sin resultados para '$Query')"; return }
+  # Preferir resultados que mencionen la consulta
+  $norm = Normalize-Name $Query
+  $hits = @($results | Where-Object { (Normalize-Name $_.Name).Contains($norm) })
+  if ($hits.Count -eq 0) { $hits = @($results) }
+  $seen = @{}
+  $printed = 0
+  foreach ($r in ($hits | Sort-Object Y)) {
+    if ($seen.ContainsKey($r.Name)) { continue }
+    $seen[$r.Name] = 1
+    Write-Output $r.Name
+    $printed++
+    if ($printed -ge $MaxResults) { break }
+  }
+}
+
+# ------------------- Menú contextual del mensaje -------------------
+
+function Find-ContextMenu($win) {
+  foreach ($n in @('Menu', 'Menú', 'Context menu', 'Menú contextual')) {
+    $m = Find-By $win $n $CT::Menu
+    if ($m) { return $m }
+  }
+  $items = Find-All-By $win $CT::MenuItem
+  if ($items.Count -gt 0) { return $items[0] }
+  return $null
+}
+
+function Click-MenuItem($win, $labels) {
+  $item = Wait-Until -TimeoutMs 3000 {
+    foreach ($l in $labels) {
+      $i = Find-By $win $l $CT::MenuItem
+      if ($i) { return $i }
+    }
+    return $null
+  }
+  if (-not $item) { throw "No se encontró la opción del menú: $($labels -join ' / ')" }
+  Click-Element $item | Out-Null
+}
+
+# Abre el menú del último mensaje: clic derecho sobre la burbuja o el botón de opciones.
+function Open-LastMessageMenu($win) {
+  $g = Get-LastMessageGroup $win
+  if (-not $g) { throw 'No se encontraron mensajes en el chat.' }
+  $hit = Get-MessageHitPoint $g
+  Invoke-RateLimit
+  try { [WaMouse]::RightClick([int]($hit.X + $hit.Width / 2), [int]($hit.Y + $hit.Height / 2)) } catch { }
+  Start-Sleep -Milliseconds 500
+  $menu = Find-ContextMenu $win
+  if ($menu) { return $menu }
+  # Respaldo: botón de opciones del mensaje
+  $btn = Find-By $g.El 'Menu' $CT::Button
+  if (-not $btn) { $btn = Find-By $g.El 'Menú' $CT::Button }
+  if (-not $btn) { $btn = Find-Prefix $g.El @('Message options', 'Opciones del mensaje', 'More options', 'Más opciones') $CT::Button }
+  if ($btn) {
+    Click-Element $btn | Out-Null
+    $menu = Wait-Until -TimeoutMs 2500 { Find-ContextMenu $win }
+    if ($menu) { return $menu }
+  }
+  throw 'No se pudo abrir el menú del último mensaje.'
+}
+
 # ------------------- Comandos -------------------
-$win = Ensure-WaWindow
-Activate-Wa $win
+$script:WaWin = Ensure-WaWindow
+Activate-Wa $script:WaWin
+try { Close-WaModals $script:WaWin | Out-Null } catch { }
 
 switch ($Command) {
   'openapp' {
     Write-Output 'WhatsApp abierto.'
   }
   'chats' {
-    $names = Get-ChatRows $win
-    $names | Select-Object -Skip $Offset -First $Limit | ForEach-Object { Write-Output $_ }
+    $rows = @()
+    if ($Archived) {
+      $arch = Find-Prefix $script:WaWin @('Archived', 'Archivados') $CT::Button
+      if (-not $arch) { $arch = Find-Prefix $script:WaWin @('Archived', 'Archivados') $CT::ListItem }
+      if (-not $arch) { $arch = Find-Prefix $script:WaWin @('Archived', 'Archivados') $null }
+      if (-not $arch) { throw 'No se encontró la entrada de chats archivados.' }
+      Click-Element $arch | Out-Null
+      Start-Sleep -Milliseconds 1200
+      $rows = @(Get-ChatRows $script:WaWin)
+      $rows | Select-Object -Skip $Offset -First $Limit | ForEach-Object { Write-Output $_ }
+      $back = Find-By $script:WaWin 'Back' $CT::Button
+      if (-not $back) { $back = Find-By $script:WaWin 'Atrás' $CT::Button }
+      if ($back) { Click-Element $back | Out-Null } else { Send-Keys '{ESC}' }
+    } else {
+      $rows = @(Get-ChatRows $script:WaWin)
+      $rows | Select-Object -Skip $Offset -First $Limit | ForEach-Object { Write-Output $_ }
+    }
   }
   'search' {
     if (-not $To) { throw 'Falta -To (texto a buscar).' }
-    $search = Get-SearchEdit $win
+    $search = Get-SearchEdit $script:WaWin
     if (-not $search) { throw 'No se encontró el buscador de chats.' }
     $search.SetFocus()
     Start-Sleep -Milliseconds 300
     Set-ElementText $search $To | Out-Null
     Start-Sleep -Milliseconds 1800
-    Get-ChatRows $win | ForEach-Object { Write-Output $_ }
+    Get-ChatRows $script:WaWin | ForEach-Object { Write-Output $_ }
     Set-ElementText $search '' | Out-Null
   }
   'status' {
-    $p = Get-Process -Id $win.Current.ProcessId -ErrorAction SilentlyContinue
+    $p = Get-Process -Id $script:WaWin.Current.ProcessId -ErrorAction SilentlyContinue
     [pscustomobject]@{
       ok     = $true
-      window = $win.Current.Name
+      window = $script:WaWin.Current.Name
       process = $p.ProcessName
-      pid    = $win.Current.ProcessId
-      rect   = "$($win.Current.BoundingRectangle)"
+      pid    = $script:WaWin.Current.ProcessId
+      rect   = "$($script:WaWin.Current.BoundingRectangle)"
     } | ConvertTo-Json -Compress
   }
   'open' {
-    Open-Chat $win $To
-    Write-Output "Chat abierto: $To"
+    Invoke-WithRecovery 'abrir chat' {
+      Open-Chat $script:WaWin $To
+      Write-Output "Chat abierto: $To"
+    }
   }
   'read' {
-    Open-Chat $win $To
-    Start-Sleep -Milliseconds 900
-    $groups = Find-All-By $win $CT::Group
-    $msgs = @()
-    foreach ($g in $groups) {
-      $n = $g.Current.Name
-      $r = $g.Current.BoundingRectangle
-      if (-not $n -or $r.Width -le 0) { continue }
-      if ($r.X -lt 400) { continue }
-      if ($n -notmatch '\d{1,2}:\d{2}') { continue }
-      $n = ($n -replace '\s+', ' ').Trim()
-      if ($n -eq 'Delivered') { continue }
-      $msgs += [pscustomobject]@{ Name = $n; Y = [int]$r.Y }
+    Invoke-WithRecovery 'leer chat' {
+      Open-Chat $script:WaWin $To
+      if ($Scroll -gt 0) { Scroll-ChatUp $script:WaWin $Scroll | Out-Null }
+      Start-Sleep -Milliseconds 700
+      $ordered = @(Get-ReadableMessages $script:WaWin)
+      if ($ordered.Count -eq 0) {
+        Write-Output '(sin mensajes visibles legibles)'
+      } else {
+        $ordered | Select-Object -Last $Last | ForEach-Object {
+          $line = $_.Name
+          if ($_.Status) { $line = "$line  [recibo: $($_.Status)]" }
+          Write-Output $line
+        }
+      }
     }
-    if ($msgs.Count -eq 0) { Write-Output '(sin mensajes visibles legibles)'; break }
-    $key = @{}
-    $ordered = @()
-    foreach ($m in ($msgs | Sort-Object Y)) {
-      if ($key.ContainsKey($m.Name)) { continue }
-      $key[$m.Name] = 1
-      $ordered += $m
-    }
-    $ordered | Select-Object -Last $Last | ForEach-Object { Write-Output $_.Name }
   }
   'dump' {
-    Open-Chat $win $To
-    $all = $win.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-    $rows = @()
-    foreach ($e in $all) {
-      $cur = $e.Current
-      $n = $cur.Name
-      $r = $cur.BoundingRectangle
-      if (-not $n -or $r.Width -le 0) { continue }
-      if ($r.X -lt 300) { continue }
-      if ($r.Y -lt 100) { continue }
-      $rows += [pscustomobject]@{ Y = [int]$r.Y; X = [int]$r.X; T = $cur.ControlType.ProgrammaticName.Replace('ControlType.', ''); N = $n }
+    Invoke-WithRecovery 'dump del chat' {
+      Open-Chat $script:WaWin $To
+      $all = $script:WaWin.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+      $rows = @()
+      foreach ($e in $all) {
+        try {
+          $cur = $e.Current
+          $n = $cur.Name
+          $r = $cur.BoundingRectangle
+          if (-not $n -or $r.Width -le 0) { continue }
+          if ($r.X -lt 300) { continue }
+          if ($r.Y -lt 100) { continue }
+          $rows += [pscustomobject]@{ Y = [int]$r.Y; X = [int]$r.X; T = $cur.ControlType.ProgrammaticName.Replace('ControlType.', ''); N = $n }
+        } catch { }
+      }
+      $rows | Sort-Object Y | Select-Object -Last 30 | ForEach-Object { "[$($_.T)] ($($_.X),$($_.Y)) $($_.N.Substring(0, [Math]::Min(80, $_.N.Length)))" }
     }
-    $rows | Sort-Object Y | Select-Object -Last 30 | ForEach-Object { "[$($_.T)] ($($_.X),$($_.Y)) $($_.N.Substring(0, [Math]::Min(80, $_.N.Length)))" }
   }
   'send' {
     if (-not $Text) { throw 'Falta -Text.' }
-    Open-Chat $win $To
-    $edit = Get-MessageEdit $win
-    if (-not $edit) { Start-Sleep -Seconds 1; $edit = Get-MessageEdit $win }
-    if (-not $edit) { throw 'No se encontró la caja de mensaje.' }
-    $edit.SetFocus()
-    Start-Sleep -Milliseconds 300
-    $how = Set-ElementText $edit $Text
-    Start-Sleep -Milliseconds 500
-    $vpRead = ''
-    try { $vpRead = $edit.GetCurrentPropertyValue([System.Windows.Automation.ValuePattern]::ValueProperty) } catch { $vpRead = '(no legible)' }
-    Write-Output "texto en caja ($how): $vpRead"
-    if ($DryRun) {
-      [System.Windows.Forms.SendKeys]::SendWait('^a')
-      [System.Windows.Forms.SendKeys]::SendWait('{DEL}')
-      Write-Output 'DryRun: no enviado.'
-      break
+    Invoke-WithRecovery 'preparar mensaje' {
+      Open-Chat $script:WaWin $To
+      $edit = Wait-Until -TimeoutMs 8000 { Get-MessageEdit $script:WaWin }
+      if (-not $edit) { throw 'No se encontró la caja de mensaje.' }
+      $edit.SetFocus()
+      Start-Sleep -Milliseconds 250
+      $how = Set-ElementText $edit $Text
+      $vpRead = ''
+      try { $vpRead = $edit.GetCurrentPropertyValue([System.Windows.Automation.ValuePattern]::ValueProperty) } catch { $vpRead = '(no legible)' }
+      Write-Output "texto en caja ($how): $vpRead"
     }
-    [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-    Start-Sleep -Milliseconds 800
-    Write-Output "Mensaje enviado a $To ($how)."
+    if ($DryRun) {
+      # DryRun del composer: el texto se escribió y se verificó; ahora se borra sin enviar.
+      Send-Keys '^a'
+      Send-Keys '{DEL}'
+      Write-Output 'DryRun: no enviado (texto borrado de la caja).'
+    } else {
+      # El envío final no se reintenta para no duplicar mensajes.
+      Send-Keys '{ENTER}'
+      Start-Sleep -Milliseconds 800
+      Write-Output "Mensaje enviado a $To."
+    }
   }
   'file' {
     if (-not $Path) { throw 'Falta -Path.' }
     if (-not (Test-Path $Path)) { throw "No existe el archivo: $Path" }
     $Path = (Resolve-Path $Path).Path
-    Open-Chat $win $To
-    $attach = Find-By $win 'Attach' $CT::Button
-    if (-not $attach) { $attach = Find-By $win 'Adjuntar' $CT::Button }
-    if (-not $attach) { throw 'No se encontró el botón Attach.' }
-    Click-Element $attach | Out-Null
-    Start-Sleep -Milliseconds 800
-    $doc = Find-By $win 'Document' $CT::MenuItem
-    if (-not $doc) { $doc = Find-By $win 'Documento' $CT::MenuItem }
-    if (-not $doc) { throw 'No se encontró la opción Document.' }
-    Click-Element $doc | Out-Null
-    Start-Sleep -Milliseconds 2000
-
-    # Diálogo nativo de archivo
-    $dlg = $null
-    for ($i = 0; $i -lt 20 -and -not $dlg; $i++) {
-      $children = $AE::RootElement.FindAll($TS::Children, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Window)))
-      foreach ($c in $children) {
-        $cn = $c.Current.Name
-        if ($cn -and ($cn -match 'Open|Abrir') -and ($c.Current.ClassName -match '#32770|Dialog')) { $dlg = $c; break }
+    Invoke-WithRecovery 'preparar adjunto' {
+      Open-Chat $script:WaWin $To
+      $attach = Wait-Until -TimeoutMs 5000 {
+        $a = Find-By $script:WaWin 'Attach' $CT::Button
+        if (-not $a) { $a = Find-By $script:WaWin 'Adjuntar' $CT::Button }
+        return $a
       }
-      if (-not $dlg) { Start-Sleep -Milliseconds 500 }
-    }
-    if (-not $dlg) { throw 'No apareció el diálogo de selección de archivo.' }
-
-    $edits = Find-All-By $dlg $CT::Edit
-    $filenameEdit = $null
-    foreach ($e in $edits) { if ($e.Current.Name -match 'File name|Nombre de archivo') { $filenameEdit = $e; break } }
-    if (-not $filenameEdit -and $edits.Count -gt 0) { $filenameEdit = $edits[$edits.Count - 1] }
-    if (-not $filenameEdit) { throw 'No se encontró el campo de nombre de archivo.' }
-    Set-ElementText $filenameEdit $Path | Out-Null
-    Start-Sleep -Milliseconds 500
-    $openBtn = Find-By $dlg 'Open' $CT::Button
-    if (-not $openBtn) { $openBtn = Find-By $dlg 'Abrir' $CT::Button }
-    if (-not $openBtn) { throw 'No se encontró el botón Open del diálogo.' }
-    Click-Element $openBtn | Out-Null
-    Start-Sleep -Milliseconds 2500
-
-    if ($Caption) {
-      $cap = Find-Prefix $win @('Add a caption', 'Añadir comentario', 'Agregar comentario') $CT::Edit
-      if ($cap) { Set-ElementText $cap $Caption | Out-Null; Start-Sleep -Milliseconds 500 }
+      if (-not $attach) { throw 'No se encontró el botón Attach.' }
+      Click-Element $attach | Out-Null
+      $doc = Wait-Until -TimeoutMs 5000 {
+        $d = Find-By $script:WaWin 'Document' $CT::MenuItem
+        if (-not $d) { $d = Find-By $script:WaWin 'Documento' $CT::MenuItem }
+        return $d
+      }
+      if (-not $doc) { throw 'No se encontró la opción Document.' }
+      Click-Element $doc | Out-Null
+      # Diálogo nativo de archivo
+      $dlg = Wait-Until -TimeoutMs 12000 {
+        $children = $AE::RootElement.FindAll($TS::Children, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Window)))
+        foreach ($c in $children) {
+          try {
+            $cn = $c.Current.Name
+            if ($cn -and ($cn -match 'Open|Abrir') -and ($c.Current.ClassName -match '#32770|Dialog')) { return $c }
+          } catch { }
+        }
+        return $null
+      }
+      if (-not $dlg) { throw 'No apareció el diálogo de selección de archivo.' }
+      $edits = Find-All-By $dlg $CT::Edit
+      $filenameEdit = $null
+      foreach ($e in $edits) { if ($e.Current.Name -match 'File name|Nombre de archivo') { $filenameEdit = $e; break } }
+      if (-not $filenameEdit -and $edits.Count -gt 0) { $filenameEdit = $edits[$edits.Count - 1] }
+      if (-not $filenameEdit) { throw 'No se encontró el campo de nombre de archivo.' }
+      Set-ElementText $filenameEdit $Path | Out-Null
+      Start-Sleep -Milliseconds 400
+      $openBtn = Find-By $dlg 'Open' $CT::Button
+      if (-not $openBtn) { $openBtn = Find-By $dlg 'Abrir' $CT::Button }
+      if (-not $openBtn) { throw 'No se encontró el botón Open del diálogo.' }
+      Click-Element $openBtn | Out-Null
+      # Esperar la vista previa y el caption opcional
+      $preview = Wait-Until -TimeoutMs 12000 {
+        $s = Find-By $script:WaWin 'Send 1 selected' $CT::Button
+        if (-not $s) { $s = Find-Prefix $script:WaWin @('Send', 'Enviar') $CT::Button }
+        return $s
+      }
+      if (-not $preview) { throw 'No apareció la vista previa del adjunto.' }
+      if ($Caption) {
+        $cap = Wait-Until -TimeoutMs 4000 { Find-Prefix $script:WaWin @('Add a caption', 'Añadir comentario', 'Agregar comentario') $CT::Edit }
+        if ($cap) { Set-ElementText $cap $Caption | Out-Null }
+      }
     }
     if ($DryRun) {
-      [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+      Send-Keys '{ESC}'
       Start-Sleep -Milliseconds 500
       Write-Output 'DryRun: adjunto descartado (no enviado).'
-      break
+    } else {
+      # El envío final no se reintenta para no duplicar el archivo.
+      $send = Find-By $script:WaWin 'Send 1 selected' $CT::Button
+      if (-not $send) { $send = Find-Prefix $script:WaWin @('Send', 'Enviar') $CT::Button }
+      if (-not $send) { throw 'No se encontró el botón de enviar del adjunto.' }
+      Click-Element $send | Out-Null
+      Start-Sleep -Milliseconds 800
+      Write-Output "Archivo enviado a $To : $Path"
     }
-    $send = Find-By $win 'Send 1 selected' $CT::Button
-    if (-not $send) { $send = Find-Prefix $win @('Send', 'Enviar') $CT::Button }
-    if (-not $send) { throw 'No se encontró el botón de enviar del adjunto.' }
-    Click-Element $send | Out-Null
+  }
+  'searchchat' {
+    Invoke-WithRecovery 'buscar dentro del chat' {
+      Open-Chat $script:WaWin $To
+      Search-InChat $script:WaWin $Text $Limit
+    }
+  }
+  'markread' {
+    Invoke-WithRecovery 'marcar como leído' {
+      $w = $script:WaWin
+      Open-Chat $w $To
+      Write-Output "Chat abierto (se marca leído al abrirlo): $To"
+      $menu = Find-HeaderButton $w @('Menu', 'Menú', 'More options', 'Más opciones')
+      if ($menu) {
+        Click-Element $menu | Out-Null
+        $item = Wait-Until -TimeoutMs 2500 {
+          $i = Find-By $w 'Mark as read' $CT::MenuItem
+          if (-not $i) { $i = Find-By $w 'Marcar como leído' $CT::MenuItem }
+          return $i
+        }
+        if ($item) {
+          Click-Element $item | Out-Null
+          Write-Output 'Menú: "marcar como leído" pulsado.'
+        } else {
+          $unread = Find-By $w 'Mark as unread' $CT::MenuItem
+          if (-not $unread) { $unread = Find-By $w 'Marcar como no leído' $CT::MenuItem }
+          Send-Keys '{ESC}'
+          if ($unread) { Write-Output 'El chat ya estaba marcado como leído.' }
+          else { Write-Output 'No se encontró la opción en el menú (el chat ya queda leído al abrirlo).' }
+        }
+      } else {
+        Write-Output 'No se encontró el menú del header (el chat ya queda leído al abrirlo).'
+      }
+    }
+  }
+  'groupinfo' {
+    Invoke-WithRecovery 'info del grupo' {
+      $w = $script:WaWin
+      Open-Chat $w $To
+      $hdr = Get-HeaderMainElement $w
+      if (-not $hdr) { throw 'No se encontró el encabezado del chat para abrir la info.' }
+      Click-Element $hdr | Out-Null
+      $rows = Wait-Until -TimeoutMs 8000 {
+        $list = @()
+        foreach ($t in @($CT::ListItem, $CT::DataItem)) {
+          $els = Find-All-By $w $t
+          foreach ($e in $els) {
+            try {
+              $r = $e.Current.BoundingRectangle
+              $n = $e.Current.Name
+              if (-not $n -or $r.Width -le 0 -or $r.X -lt 350) { continue }
+              $n = ($n -replace '\s+', ' ').Trim()
+              $list += [pscustomobject]@{ Name = $n; Y = [int]$r.Y; El = $e }
+            } catch { }
+          }
+        }
+        if ($list.Count -gt 0) { return $list } else { return $null }
+      }
+      $minY = 0
+      try {
+        $all = $w.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+        foreach ($e in $all) {
+          try {
+            if ($e.Current.Name -match '(?i)^\d+\s+(participants?|participantes?)$') { $minY = [int]$e.Current.BoundingRectangle.Y; break }
+          } catch { }
+        }
+      } catch { }
+      $lines = @()
+      if ($rows) {
+        $skipRx = '(?i)^(Add participant|Añadir participante|Invite via link|Invitar mediante enlace|Group settings|Ajustes del grupo|Exit group|Salir del grupo|Media|Archivos|Links|Enlaces|Muted|Silenciado|Search|Buscar|Close|Cerrar|Back|Atrás|View all|Ver todo|Notifications|Notificaciones|Starred|Destacados|Stickers|GIF|Polls|Encuestas|Events|Eventos|Contacts|Contactos)'
+        $seen = @{}
+        foreach ($it in ($rows | Sort-Object Y)) {
+          if ($it.Y -lt $minY) { continue }
+          if ($it.Name -match $skipRx) { continue }
+          if ($seen.ContainsKey($it.Name)) { continue }
+          $seen[$it.Name] = 1
+          $isAdmin = $false
+          if ($it.Name -match '(?i)(group admin|administrador del grupo|\badmin\b)') { $isAdmin = $true }
+          if (-not $isAdmin) {
+            try {
+              $desc = $it.El.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+              foreach ($d in $desc) {
+                try { if ($d.Current.Name -match '(?i)admin|administrador') { $isAdmin = $true; break } } catch { }
+              }
+            } catch { }
+          }
+          $clean = ($it.Name -replace '(?i),?\s*(group admin|administrador del grupo|admin)\.?', '').Trim()
+          $tag = ''
+          if ($isAdmin) { $tag = ' [admin]' }
+          $lines += "$clean$tag"
+          if ($lines.Count -ge 300) { break }
+        }
+      }
+      # Cerrar el panel de info (botón Close/Cerrar dentro del panel o Esc)
+      $closeBtn = $null
+      try {
+        $btns = Find-All-By $w $CT::Button
+        foreach ($b in $btns) {
+          try {
+            $bn = $b.Current.Name
+            $br = $b.Current.BoundingRectangle
+            if ($br.Width -le 0 -or $br.X -lt 350) { continue }
+            if ($bn -eq 'Close' -or $bn -eq 'Cerrar') { $closeBtn = $b; break }
+          } catch { }
+        }
+      } catch { }
+      if ($closeBtn) { try { Click-Element $closeBtn | Out-Null } catch { Send-Keys '{ESC}' } } else { Send-Keys '{ESC}' }
+      if (-not $rows) { throw 'No se encontró la lista de participantes (¿es un grupo? ¿se abrió el panel?).' }
+      if ($lines.Count -eq 0) { Write-Output '(sin participantes legibles; prueba wa.ps1 dump -To "<grupo>")' }
+      $lines | ForEach-Object { Write-Output $_ }
+    }
+  }
+  'reply' {
+    if (-not $Text) { throw 'Falta -Text.' }
+    Invoke-WithRecovery 'preparar respuesta' {
+      Open-Chat $script:WaWin $To
+      Open-LastMessageMenu $script:WaWin | Out-Null
+      Click-MenuItem $script:WaWin @('Reply', 'Responder')
+      $edit = Wait-Until -TimeoutMs 6000 { Get-MessageEdit $script:WaWin }
+      if (-not $edit) { throw 'No se encontró la caja de mensaje tras pulsar Responder.' }
+      $edit.SetFocus()
+      Start-Sleep -Milliseconds 250
+      Set-ElementText $edit $Text | Out-Null
+    }
+    if ($DryRun) {
+      Send-Keys '{ESC}'
+      Send-Keys '{ESC}'
+      Write-Output 'DryRun: respuesta no enviada.'
+    } else {
+      Send-Keys '{ENTER}'
+      Start-Sleep -Milliseconds 800
+      Write-Output "Respuesta enviada a $To."
+    }
+  }
+  'forward' {
+    if (-not $Target) { throw 'Falta -Target (chat destino del reenvío).' }
+    Invoke-WithRecovery 'preparar reenvío' {
+      $w = $script:WaWin
+      Open-Chat $w $To
+      Open-LastMessageMenu $w | Out-Null
+      Click-MenuItem $w @('Forward', 'Reenviar')
+      $fsearch = Wait-Until -TimeoutMs 8000 {
+        $edits = Find-All-By $w $CT::Edit
+        foreach ($e in $edits) {
+          try {
+            $r = $e.Current.BoundingRectangle
+            if ($r.Width -le 0) { continue }
+            if ($e.Current.Name -match 'Type a message|Escribir un mensaje') { continue }
+            return $e
+          } catch { }
+        }
+        return $null
+      }
+      if (-not $fsearch) { throw 'No apareció el diálogo de reenvío.' }
+      $fsearch.SetFocus()
+      Set-ElementText $fsearch $Target | Out-Null
+      $row = Wait-Until -TimeoutMs 6000 {
+        $rows = Find-All-By $w $CT::DataItem
+        foreach ($r in $rows) {
+          try { if (Test-NameMatch $r.Current.Name $Target) { return $r } } catch { }
+        }
+        return $null
+      }
+      if (-not $row) { throw "No se encontró el destino '$Target' en el diálogo de reenvío." }
+    }
+    Send-Keys '{DOWN}'
+    Start-Sleep -Milliseconds 250
+    Send-Keys '{ENTER}'
+    Start-Sleep -Milliseconds 900
+    # Si el diálogo queda abierto, pulsar su botón de enviar (está por encima del composer)
+    $composer = Get-MessageEdit $script:WaWin
+    $maxY = 99999
+    if ($composer) { try { $maxY = [int]$composer.Current.BoundingRectangle.Y - 80 } catch { } }
+    $sendBtn = $null
+    $buttons = Find-All-By $script:WaWin $CT::Button
+    foreach ($b in $buttons) {
+      try {
+        $n = $b.Current.Name
+        $r = $b.Current.BoundingRectangle
+        if ($r.Width -le 0) { continue }
+        if ($r.Y -ge $maxY) { continue }
+        if ($n -match '^(Send|Enviar)') { $sendBtn = $b; break }
+      } catch { }
+    }
+    if ($sendBtn) {
+      Click-Element $sendBtn | Out-Null
+      Start-Sleep -Milliseconds 700
+    }
+    Write-Output "Último mensaje reenviado a $Target."
+  }
+  'delete' {
+    if (-not $ConfirmDelete) { throw 'Borrar un mensaje requiere -ConfirmDelete (confirmación explícita).' }
+    Invoke-WithRecovery 'preparar borrado' {
+      $w = $script:WaWin
+      Open-Chat $w $To
+      Open-LastMessageMenu $w | Out-Null
+      Click-MenuItem $w @('Delete', 'Eliminar')
+    }
+    # Confirmación: acción irreversible, sin reintento automático.
+    $everyone = Wait-Until -TimeoutMs 3000 {
+      return (Find-Prefix $script:WaWin @('Delete for everyone', 'Eliminar para todos') $CT::RadioButton)
+    }
+    if ($everyone) { try { Click-Element $everyone | Out-Null } catch { } }
+    $confirm = Wait-Until -TimeoutMs 4000 {
+      $b = Find-By $script:WaWin 'Delete' $CT::Button
+      if (-not $b) { $b = Find-By $script:WaWin 'Eliminar' $CT::Button }
+      return $b
+    }
+    if (-not $confirm) { throw 'No apareció el diálogo de confirmación de borrado.' }
+    Click-Element $confirm | Out-Null
     Start-Sleep -Milliseconds 800
-    Write-Output "Archivo enviado a $To : $Path"
+    Write-Output 'Último mensaje borrado.'
+  }
+  'downloadmedia' {
+    Invoke-WithRecovery 'descargar media' {
+      $w = $script:WaWin
+      Open-Chat $w $To
+      $groups = @(Get-MessageGroups $w)
+      if ($groups.Count -eq 0) { throw 'No se encontraron mensajes en el chat.' }
+      $mediaRx = '(?i)(image|imagen|foto|photo|video|vídeo|audio|document|documento|sticker|gif|archivo|file|pdf|\.jpg|\.jpeg|\.png|\.mp4|\.mp3|\.pdf)'
+      $done = $false
+      for ($i = $groups.Count - 1; $i -ge 0 -and -not $done; $i--) {
+        $g = $groups[$i]
+        $isMedia = $g.Name -match $mediaRx
+        $img = $null
+        $dl = $null
+        try {
+          $imgs = Find-All-By $g.El $CT::Image
+          if ($imgs.Count -gt 0) { $img = $imgs[0]; $isMedia = $true }
+        } catch { }
+        try {
+          $btns = Find-All-By $g.El $CT::Button
+          foreach ($b in $btns) {
+            $bn = $b.Current.Name
+            if ($bn -match '(?i)(download|descargar)') { $dl = $b; break }
+          }
+        } catch { }
+        if (-not $isMedia -and -not $dl) { continue }
+        if ($dl) {
+          Click-Element $dl | Out-Null
+          Write-Output "Descargando media: $($g.Name)"
+          $done = $true
+          break
+        }
+        if ($img) {
+          Click-Element $img | Out-Null
+          Start-Sleep -Milliseconds 900
+          $vdl = Wait-Until -TimeoutMs 4000 {
+            $b = Find-By $w 'Download' $CT::Button
+            if (-not $b) { $b = Find-By $w 'Descargar' $CT::Button }
+            return $b
+          }
+          if ($vdl) {
+            Click-Element $vdl | Out-Null
+            Write-Output "Descargando media: $($g.Name)"
+            $done = $true
+          }
+          Send-Keys '{ESC}'
+          Start-Sleep -Milliseconds 400
+        }
+      }
+      if (-not $done) { throw 'No se encontró un adjunto descargable en los últimos mensajes.' }
+    }
   }
 }

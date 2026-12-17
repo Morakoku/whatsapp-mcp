@@ -12,6 +12,7 @@ pub mod dispatch;
 pub mod humanizer;
 pub mod i18n;
 pub mod mcp;
+pub mod metrics;
 pub mod runners;
 pub mod state;
 pub mod tools;

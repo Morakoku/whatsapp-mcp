@@ -96,7 +96,11 @@ fn strip_trailing_time(s: &str) -> String {
         "a.m.", "p.m.", "a. m.", "p. m.", "A.M.", "P.M.", "AM", "PM", "am", "pm",
     ] {
         if base.to_lowercase().ends_with(&suf.to_lowercase()) {
-            base = base[..base.len() - suf.len()].trim_end();
+            // Corta por bytes solo si cae en un límite de carácter (texto Unicode raro).
+            match base.get(..base.len() - suf.len()) {
+                Some(cut) => base = cut.trim_end(),
+                None => break,
+            }
             break;
         }
     }
@@ -125,7 +129,7 @@ pub fn clean_chat_line(line: &str) -> String {
     let mut n = line.trim().to_string();
     for p in ["Ver estado ", "View status "] {
         if n.to_lowercase().starts_with(&p.to_lowercase()) {
-            n = n[p.len()..].to_string();
+            n = n.get(p.len()..).unwrap_or("").to_string();
             break;
         }
     }
@@ -142,7 +146,7 @@ pub fn clean_chat_line(line: &str) -> String {
                 "mensaje sin leer ",
             ] {
                 if rl.starts_with(p) {
-                    n = rest[p.len()..].trim_start().to_string();
+                    n = rest.get(p.len()..).unwrap_or("").trim_start().to_string();
                     break;
                 }
             }
@@ -160,6 +164,40 @@ pub fn truncate(s: &str, max: usize) -> String {
         let mut out: String = s.chars().take(max).collect();
         out.push('…');
         out
+    }
+}
+
+/// Enmascara un contacto para la auditoría cuando `privacyMode` está activo:
+/// conserva los últimos 4 dígitos (y el prefijo no numérico) y tapa el resto.
+pub fn mask_contact(s: &str) -> String {
+    let digit_count = s.chars().filter(|c| c.is_ascii_digit()).count();
+    if digit_count >= 4 {
+        let mut seen = 0usize;
+        let mut out: String = s
+            .chars()
+            .rev()
+            .map(|c| {
+                if c.is_ascii_digit() {
+                    seen += 1;
+                    if seen <= 4 {
+                        c
+                    } else {
+                        '*'
+                    }
+                } else {
+                    c
+                }
+            })
+            .collect();
+        out = out.chars().rev().collect();
+        out
+    } else if s.chars().count() > 4 {
+        let chars: Vec<char> = s.chars().collect();
+        let head: String = chars[..2].iter().collect();
+        let tail: String = chars[chars.len() - 2..].iter().collect();
+        format!("{}***{}", head, tail)
+    } else {
+        s.to_string()
     }
 }
 
@@ -359,5 +397,40 @@ mod tests {
         assert!(resolve_media(&dir.join("no-existe"), "1", "").is_err());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mask_contact_tapa_todo_menos_los_ultimos_digitos() {
+        let masked = mask_contact("+57 300 123 4567");
+        assert!(masked.ends_with("4567"), "{masked}");
+        assert!(!masked.contains("300123"), "{masked}");
+        assert_eq!(mask_contact(""), "");
+        assert_eq!(mask_contact("abc"), "abc");
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        // #79: normalize_to acepta cualquier string sin desmayar y es idempotente.
+        #[test]
+        fn prop_normalize_to_es_idempotente(s in any::<String>()) {
+            let una = normalize_to(&s);
+            let dos = normalize_to(&una);
+            prop_assert_eq!(una, dos);
+        }
+
+        // #79: clean_chat_line acepta cualquier string y nunca deja espacios al final.
+        #[test]
+        fn prop_clean_chat_line_no_panica(s in any::<String>()) {
+            let out = clean_chat_line(&s);
+            prop_assert_eq!(out.trim_end(), out.as_str());
+        }
+
+        // La máscara de privacidad tampoco debe entrar en pánico con Unicode raro.
+        #[test]
+        fn prop_mask_contact_no_panica(s in any::<String>()) {
+            let masked = mask_contact(&s);
+            prop_assert_eq!(masked.is_empty(), s.is_empty());
+        }
     }
 }

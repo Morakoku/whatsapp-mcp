@@ -28,6 +28,23 @@ fn kill_tree(pid: u32) {
         .status();
 }
 
+/// Aviso cuando un comando consume más del 80% del timeout configurado (#74).
+pub fn slow_warning(elapsed: Duration, timeout: Duration) -> Option<String> {
+    if timeout.is_zero() {
+        return None;
+    }
+    if elapsed.as_secs_f64() > timeout.as_secs_f64() * 0.8 {
+        Some(format!(
+            "\n[aviso] El comando tardó {:.1}s de un timeout de {:.1}s (>{:.0}%). Si es normal, sube los timeouts en wa-config.json.",
+            elapsed.as_secs_f64(),
+            timeout.as_secs_f64(),
+            80.0
+        ))
+    } else {
+        None
+    }
+}
+
 /// Mata el proceso asociado a una petición cancelada.
 pub fn cancel(reg: &Registry, key: &str) {
     let pid = reg.lock().ok().and_then(|mut m| m.remove(key));
@@ -148,9 +165,56 @@ pub fn run(
     }
 
     if status.success() {
+        if let Some(warning) = slow_warning(start.elapsed(), timeout) {
+            out.push_str(&warning);
+        }
         Ok(out)
     } else {
         let msg = if !err.trim().is_empty() { err } else { out };
         Err(msg.trim().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aviso_solo_pasado_el_80_por_ciento() {
+        let timeout = Duration::from_millis(1000);
+        assert!(slow_warning(Duration::from_millis(500), timeout).is_none());
+        assert!(slow_warning(Duration::from_millis(800), timeout).is_none());
+        let aviso = slow_warning(Duration::from_millis(850), timeout).expect("debe avisar");
+        assert!(aviso.contains("80"));
+        assert!(aviso.contains("timeout"));
+        assert!(slow_warning(Duration::from_millis(10), Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn cancelacion_mata_el_proceso_y_limpia_el_registro() {
+        let reg = new_registry();
+        let reg_child = reg.clone();
+        let start = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/c", "ping", "-n", "10", "127.0.0.1"]);
+            run(cmd, Duration::from_secs(30), "req-cancel", &reg_child)
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            reg.lock().unwrap().contains_key("req-cancel"),
+            "el PID debe estar registrado mientras corre"
+        );
+        cancel(&reg, "req-cancel");
+        let result = handle.join().expect("el hilo no debe entrar en pánico");
+        assert!(result.is_err(), "el proceso cancelado termina con error");
+        assert!(
+            reg.lock().unwrap().is_empty(),
+            "no debe quedar ningún PID registrado"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "la cancelación debe cortar el proceso lento"
+        );
     }
 }

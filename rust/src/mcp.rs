@@ -1,13 +1,19 @@
 //! mcp - servidor MCP por stdio (JSON-RPC por líneas) en Rust.
+//!
+//! Soporta peticiones sueltas y lotes JSON-RPC (array → array, sin responder a
+//! las notificaciones), emite `notifications/progress` cuando la petición trae
+//! `_meta.progressToken`, `notifications/message` en errores de herramienta y
+//! registra cada `tools/call` en las métricas (`wa_metrics`).
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use crate::{config, dispatch, tools};
+use crate::{config, dispatch, state, tools};
 
 pub const PROTOCOLS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 pub const SERVER_NAME: &str = "whatsapp-mcp";
@@ -17,7 +23,7 @@ pub fn instructions() -> String {
     "¡Hola! Soy whatsapp-mcp (motor Rust), tu asistente de WhatsApp en este PC (cuenta ya vinculada, sin QR). \
      Dos canales: (1) app de escritorio: wa_open_app, wa_list_chats, wa_search_chats, wa_open_chat, wa_read_chat, wa_send_text, wa_send_file; \
      (2) navegador en segundo plano: waweb_open, waweb_list_chats, waweb_read_chat, waweb_send_text. \
-     También wa_status, wa_help y wa_campaign_plan (planifica campañas SOLO para clientes que ya escribieron; no envía nada). \
+     También wa_status, wa_help, wa_metrics y wa_campaign_plan (planifica campañas SOLO para clientes que ya escribieron; no envía nada). \
      Tutorial: prepara el canal → oriéntate con wa_list_chats → lee con wa_read_chat → envía con dryRun:true y luego confirm:true."
         .to_string()
 }
@@ -33,14 +39,45 @@ fn emit(v: Value) {
     let _ = out.flush();
 }
 
-fn respond(id: Option<Value>, result: Value) {
-    emit(json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "result": result }));
+fn result_value(id: Option<Value>, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "result": result })
 }
 
-fn fail(id: Option<Value>, code: i64, message: &str) {
-    emit(
-        json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "error": { "code": code, "message": message } }),
-    );
+fn error_value(id: Option<Value>, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "error": { "code": code, "message": message } })
+}
+
+/// Notificación de progreso (#43) para una petición con `_meta.progressToken`.
+fn emit_progress(token: &Value, progress: i64, total: i64) {
+    emit(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": { "progressToken": token, "progress": progress, "total": total }
+    }));
+}
+
+/// Notificación de log (#42) cuando una herramienta termina en error.
+fn emit_log(tool: &str, out: &dispatch::ToolOut) {
+    emit(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {
+            "level": "error",
+            "logger": SERVER_NAME,
+            "data": { "tool": tool, "code": out.code, "message": out.text }
+        }
+    }));
+}
+
+/// Capacidades anunciadas en `initialize` (logging, experimental y las clásicas).
+fn capabilities() -> Value {
+    json!({
+        "tools": { "listChanged": false },
+        "resources": { "listChanged": false, "subscribe": false },
+        "prompts": { "listChanged": false },
+        "logging": {},
+        "experimental": { "metrics": {} }
+    })
 }
 
 fn doc_base() -> PathBuf {
@@ -149,7 +186,236 @@ fn prompt_messages(name: &str, args: &Value) -> Option<Vec<Value>> {
     ])
 }
 
-fn _unused() {}
+/// Respuesta MCP de una herramienta (content + structuredContent + isError).
+fn tool_result_value(id: Option<Value>, res: &dispatch::ToolOut) -> Value {
+    let mut sc = json!({ "ok": !res.is_error, "output": res.text });
+    if let Some(c) = &res.code {
+        sc["code"] = json!(c);
+    }
+    if let Some(extra) = &res.extra {
+        if let (Some(dst), Some(src)) = (sc.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "result": {
+            "content": [{ "type": "text", "text": res.text }],
+            "structuredContent": sc,
+            "isError": res.is_error
+        }
+    })
+}
+
+/// Ejecuta una herramienta: acota concurrencia, mide duración, registra métricas,
+/// emite progreso y log, y convierte un panic en un error legible.
+fn execute_tool(
+    ctx: &Arc<dispatch::Ctx>,
+    name: &str,
+    args: &Value,
+    key: &str,
+    progress: Option<&Value>,
+) -> dispatch::ToolOut {
+    if let Some(token) = progress {
+        emit_progress(token, 0, 1);
+    }
+    let start = Instant::now();
+    let _permit = ctx.sem.acquire();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch::dispatch(ctx, name, args, key)
+    }));
+    let res = match result {
+        Ok(r) => r,
+        Err(_) => {
+            dispatch::ToolOut::err("Error interno: la herramienta falló inesperadamente (panic).")
+        }
+    };
+    if let Some(token) = progress {
+        emit_progress(token, 1, 1);
+    }
+    let ms = start.elapsed().as_millis() as u64;
+    ctx.metrics
+        .record(name, ms, !res.is_error, res.code.as_deref());
+    if res.is_error {
+        emit_log(name, &res);
+    }
+    res
+}
+
+/// Procesa un mensaje JSON-RPC y devuelve la respuesta (o `None` si es una
+/// notificación). Con `inline = true` (elementos de un lote) `tools/call` se
+/// ejecuta en el mismo hilo para poder devolver la respuesta dentro del lote.
+fn handle_message(
+    ctx: &Arc<dispatch::Ctx>,
+    pending: &Arc<AtomicUsize>,
+    msg: Value,
+    inline: bool,
+) -> Option<Value> {
+    let Some(obj) = msg.as_object() else {
+        return Some(error_value(None, -32600, "Petición inválida"));
+    };
+    let id = obj.get("id").cloned();
+    let method = match obj.get("method").and_then(Value::as_str) {
+        Some(m) => m.to_string(),
+        None => {
+            return if id.is_some() {
+                Some(error_value(
+                    id,
+                    -32600,
+                    "Petición inválida: falta \"method\"",
+                ))
+            } else {
+                None
+            };
+        }
+    };
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+
+    match method.as_str() {
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let version = if PROTOCOLS.contains(&requested) {
+                requested
+            } else {
+                "2025-06-18"
+            };
+            Some(result_value(
+                id,
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": capabilities(),
+                    "serverInfo": { "name": SERVER_NAME, "version": VERSION },
+                    "instructions": instructions()
+                }),
+            ))
+        }
+        "notifications/initialized" | "initialized" => None,
+        "notifications/cancelled" => {
+            if let Some(rid) = params.get("requestId") {
+                dispatch::cancel_request(ctx, &dispatch::id_key(rid));
+            }
+            None
+        }
+        "ping" => Some(result_value(id, json!({}))),
+        "tools/list" => Some(result_value(id, json!({ "tools": tools::tools() }))),
+        "resources/list" => Some(result_value(id, json!({ "resources": resources_list() }))),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            // Solo se sirven documentos publicados; la ruta sale de la lista, no del URI del cliente.
+            match doc_pairs().into_iter().find(|(u, ..)| u == uri) {
+                None => Some(error_value(
+                    id,
+                    -32602,
+                    &format!("Recurso no disponible: {}", uri),
+                )),
+                Some((_, _, path, mime)) => match std::fs::read_to_string(&path) {
+                    Ok(text) => Some(result_value(
+                        id,
+                        json!({ "contents": [{ "uri": uri, "mimeType": mime, "text": text }] }),
+                    )),
+                    Err(_) => Some(error_value(
+                        id,
+                        -32603,
+                        &format!("No se pudo leer el recurso: {}", uri),
+                    )),
+                },
+            }
+        }
+        "prompts/list" => Some(result_value(id, json!({ "prompts": tools::prompt_defs() }))),
+        "prompts/get" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            match prompt_messages(name, &args) {
+                Some(messages) => {
+                    let desc = tools::prompt_defs()
+                        .into_iter()
+                        .find(|p| p["name"].as_str() == Some(name))
+                        .and_then(|p| p["description"].as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    Some(result_value(
+                        id,
+                        json!({ "description": desc, "messages": messages }),
+                    ))
+                }
+                None => Some(error_value(
+                    id,
+                    -32602,
+                    &format!("Prompt desconocido: {}", name),
+                )),
+            }
+        }
+        "tools/call" => {
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let known = tools::tools()
+                .iter()
+                .any(|t| t["name"].as_str() == Some(name.as_str()));
+            if !known {
+                return Some(error_value(
+                    id,
+                    -32602,
+                    &format!("Herramienta desconocida: {}", name),
+                ));
+            }
+            let progress = params
+                .get("_meta")
+                .and_then(|m| m.get("progressToken"))
+                .cloned();
+            let key = id.as_ref().map(dispatch::id_key).unwrap_or_default();
+
+            if inline {
+                let res = execute_tool(ctx, &name, &args, &key, progress.as_ref());
+                if id.is_none() || dispatch::was_cancelled(ctx, &key) {
+                    return None;
+                }
+                return Some(tool_result_value(id, &res));
+            }
+
+            let ctx2 = ctx.clone();
+            let pending2 = pending.clone();
+            let id2 = id.clone();
+            let is_notification = id.is_none();
+            pending.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                // Guard RAII: el contador se decrementa aunque haya panic.
+                struct PendingGuard(Arc<AtomicUsize>);
+                impl Drop for PendingGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _pg = PendingGuard(pending2);
+                let res = execute_tool(&ctx2, &name, &args, &key, progress.as_ref());
+                if is_notification || dispatch::was_cancelled(&ctx2, &key) {
+                    return; // notificación o cancelada: no se responde
+                }
+                emit(tool_result_value(id2, &res));
+            });
+            None
+        }
+        other => {
+            if id.is_some() {
+                Some(error_value(
+                    id,
+                    -32601,
+                    &format!("Método no soportado: {}", other),
+                ))
+            } else {
+                None
+            }
+        }
+    }
+}
 
 pub fn serve() {
     let ctx = Arc::new(dispatch::Ctx::new(config::load()));
@@ -164,165 +430,44 @@ pub fn serve() {
             continue;
         }
         if line.len() > 8 * 1024 * 1024 {
-            fail(None, -32600, "Petición demasiado grande");
+            emit(error_value(None, -32600, "Petición demasiado grande"));
             continue;
         }
         let msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(_) => {
-                fail(None, -32700, "JSON inválido");
+                emit(error_value(None, -32700, "JSON inválido"));
                 continue;
             }
         };
-        if !msg.is_object() {
-            fail(None, -32600, "Petición inválida");
-            continue;
-        }
-        let id = msg.get("id").cloned();
-        let method = match msg.get("method").and_then(|m| m.as_str()) {
-            Some(m) => m.to_string(),
-            None => {
-                if id.is_some() {
-                    fail(id, -32600, "Petición inválida: falta \"method\"");
-                }
+        if let Some(items) = msg.as_array() {
+            // Lote JSON-RPC (#50): array de peticiones → array de respuestas.
+            // Las notificaciones dentro del lote no producen respuesta.
+            if items.is_empty() {
+                emit(error_value(
+                    None,
+                    -32600,
+                    "Lote vacío: se esperaba al menos una petición",
+                ));
                 continue;
             }
-        };
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-
-        match method.as_str() {
-            "initialize" => {
-                let requested = params
-                    .get("protocolVersion")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let version = if PROTOCOLS.contains(&requested) {
-                    requested
-                } else {
-                    "2025-06-18"
-                };
-                respond(
-                    id,
-                    json!({
-                        "protocolVersion": version,
-                        "capabilities": {
-                            "tools": { "listChanged": false },
-                            "resources": { "listChanged": false, "subscribe": false },
-                            "prompts": { "listChanged": false }
-                        },
-                        "serverInfo": { "name": SERVER_NAME, "version": VERSION },
-                        "instructions": instructions()
-                    }),
-                );
-            }
-            "notifications/initialized" | "initialized" => {}
-            "notifications/cancelled" => {
-                if let Some(rid) = params.get("requestId") {
-                    dispatch::cancel_request(&ctx, &dispatch::id_key(rid));
+            let mut responses = Vec::new();
+            for item in items {
+                if let Some(r) = handle_message(&ctx, &pending, item.clone(), true) {
+                    responses.push(r);
                 }
             }
-            "ping" => respond(id, json!({})),
-            "tools/list" => respond(id, json!({ "tools": tools::tools() })),
-            "resources/list" => respond(id, json!({ "resources": resources_list() })),
-            "resources/read" => {
-                let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-                // Solo se sirven documentos publicados; la ruta sale de la lista, no del URI del cliente.
-                let known = doc_pairs().into_iter().find(|(u, ..)| u == uri);
-                match known {
-                    None => fail(id, -32602, &format!("Recurso no disponible: {}", uri)),
-                    Some((_, _, path, mime)) => match std::fs::read_to_string(&path) {
-                        Ok(text) => respond(
-                            id,
-                            json!({ "contents": [{ "uri": uri, "mimeType": mime, "text": text }] }),
-                        ),
-                        Err(_) => fail(id, -32603, &format!("No se pudo leer el recurso: {}", uri)),
-                    },
-                }
+            if !responses.is_empty() {
+                emit(Value::Array(responses));
             }
-            "prompts/list" => respond(id, json!({ "prompts": tools::prompt_defs() })),
-            "prompts/get" => {
-                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                match prompt_messages(name, &args) {
-                    Some(messages) => {
-                        let desc = tools::prompt_defs()
-                            .into_iter()
-                            .find(|p| p["name"].as_str() == Some(name))
-                            .and_then(|p| p["description"].as_str().map(str::to_string))
-                            .unwrap_or_default();
-                        respond(id, json!({ "description": desc, "messages": messages }))
-                    }
-                    None => fail(id, -32602, &format!("Prompt desconocido: {}", name)),
-                }
-            }
-            "tools/call" => {
-                let name = params
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let known = tools::tools()
-                    .iter()
-                    .any(|t| t["name"].as_str() == Some(name.as_str()));
-                if !known {
-                    fail(id, -32602, &format!("Herramienta desconocida: {}", name));
-                } else {
-                    let ctx2 = ctx.clone();
-                    let key = id.as_ref().map(dispatch::id_key).unwrap_or_default();
-                    let pending2 = pending.clone();
-                    let id2 = id.clone();
-                    let is_notification = id.is_none();
-                    pending.fetch_add(1, Ordering::SeqCst);
-                    std::thread::spawn(move || {
-                        // Acota la concurrencia (cada petición puede lanzar subprocesos).
-                        let _permit = ctx2.sem.acquire();
-                        // Guard RAII: el contador se decrementa aunque haya panic.
-                        struct PendingGuard(Arc<AtomicUsize>);
-                        impl Drop for PendingGuard {
-                            fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::SeqCst);
-                            }
-                        }
-                        let _pg = PendingGuard(pending2);
-
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            dispatch::dispatch(&ctx2, &name, &args, &key)
-                        }));
-                        if is_notification || dispatch::was_cancelled(&ctx2, &key) {
-                            return; // notificación o cancelada: no se responde
-                        }
-                        let res = match result {
-                            Ok(r) => r,
-                            Err(_) => dispatch::ToolOut::err(
-                                "Error interno: la herramienta falló inesperadamente (panic).",
-                            ),
-                        };
-                        let mut sc = json!({ "ok": !res.is_error, "output": res.text });
-                        if let Some(c) = &res.code {
-                            sc["code"] = json!(c);
-                        }
-                        emit(json!({
-                            "jsonrpc": "2.0",
-                            "id": id2.unwrap_or(Value::Null),
-                            "result": {
-                                "content": [{ "type": "text", "text": res.text }],
-                                "structuredContent": sc,
-                                "isError": res.is_error
-                            }
-                        }));
-                    });
-                }
-            }
-            other => {
-                if id.is_some() {
-                    fail(id, -32601, &format!("Método no soportado: {}", other));
-                }
-            }
+        } else if let Some(r) = handle_message(&ctx, &pending, msg, false) {
+            emit(r);
         }
     }
     // stdin cerrado: esperar a que terminen las peticiones en vuelo
     while pending.load(Ordering::SeqCst) > 0 {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    // #66: no perder el último estado pendiente del debounce.
+    state::flush();
 }

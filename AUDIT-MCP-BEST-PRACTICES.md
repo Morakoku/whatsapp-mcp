@@ -1,6 +1,6 @@
 # Auditoría del servidor JS de whatsapp-mcp contra las guías de MCP
 
-> El motor vigente es Rust (`rust/`); este documento conserva la auditoría del servidor JS original como referencia.
+> El servidor que se distribuye es el JS (`mcp-server.js`); `rust/` es un port opcional para desarrollo local en Windows. Este documento conserva la auditoría del servidor JS original como referencia.
 
 Fecha: 2026-12-16 · Versión auditada: Beta 0.01 (`0.1.0-beta`)
 Guías:

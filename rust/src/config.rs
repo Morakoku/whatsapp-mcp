@@ -32,6 +32,10 @@ pub struct Config {
     pub quiet_hours: QuietHours,
     pub timeouts: Timeouts,
     pub audit: AuditCfg,
+    /// `--no-send` / `WA_NO_SEND=1`: bloquea envíos reales aunque vengan confirmados.
+    pub no_send: bool,
+    /// `privacyMode` en wa-config.json: enmascara números de contacto en la auditoría.
+    pub privacy_mode: bool,
 }
 
 impl Default for Config {
@@ -55,6 +59,8 @@ impl Default for Config {
                 max_bytes: 5_242_880,
                 keep_files: 3,
             },
+            no_send: false,
+            privacy_mode: false,
         }
     }
 }
@@ -141,5 +147,19 @@ pub fn load() -> Config {
             cfg.audit.keep_files = v.max(1) as usize;
         }
     }
+    if let Some(v) = raw.get("privacyMode").and_then(Value::as_bool) {
+        cfg.privacy_mode = v;
+    }
+    // Bloqueo de envíos reales por bandera de línea de comandos o variable de entorno.
+    let env_no_send = std::env::var("WA_NO_SEND")
+        .map(|v| {
+            matches!(
+                v.trim().to_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    let arg_no_send = std::env::args().any(|a| a == "--no-send");
+    cfg.no_send = env_no_send || arg_no_send;
     cfg
 }
