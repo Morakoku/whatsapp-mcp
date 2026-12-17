@@ -1,5 +1,5 @@
 {
-  "name": "whatsapp-mcp",
+  "name": "@morakoku/whatsapp-mcp",
   "version": "0.1.0-beta",
   "description": "Asistente MCP para WhatsApp en Windows: lee chats y envia mensajes por la app de escritorio o WhatsApp Web en segundo plano.",
   "license": "MIT",
@@ -12,6 +12,10 @@
   "bugs": {
     "url": "https://github.com/Morakoku/whatsapp-mcp/issues"
   },
+  "mcpName": "io.github.Morakoku/whatsapp-mcp",
+  "publishConfig": {
+    "access": "public"
+  },
   "main": "mcp-server.js",
   "bin": {
     "whatsapp-mcp": "mcp-server.js"
@@ -19,7 +23,7 @@
   "scripts": {
     "start": "node mcp-server.js",
     "test": "node --test tests/",
-    "check": "node --check mcp-server.js && node --check lib.js"
+    "check": "node --check mcp-server.js && node --check lib.js && node --check campaign.js && node --check humanizer.js && node --check i18n.js && node --check wa-toolkit.js"
   },
   "engines": {
     "node": ">=18"
@@ -27,8 +31,12 @@
   "files": [
     "mcp-server.js",
     "lib.js",
+    "campaign.js",
+    "humanizer.js",
+    "i18n.js",
     "wa.ps1",
     "wa-toolkit.js",
+    "wa-config.example.json",
     "README.md",
     "LICENSE"
   ],
