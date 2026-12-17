@@ -1,6 +1,6 @@
 # Motor Rust (port de whatsapp-mcp)
 
-Port a Rust de la lógica de `whatsapp-mcp`. Mientras el port avanza, la versión JS sigue siendo la que corre en OpenCode.
+Port a Rust de la lógica de `whatsapp-mcp`. El motor Rust es el vigente (conectado a OpenCode); la versión JS de la raíz queda como referencia congelada.
 
 ## Estado
 
@@ -30,8 +30,15 @@ Port a Rust de la lógica de `whatsapp-mcp`. Mientras el port avanza, la versió
 
 ## Uso
 
+Ejecuta siempre con **cwd = raíz del repo** (ahí viven `wa.ps1`, `wa-config.json` y `audit/`):
+
 ```powershell
-cd rust
-cargo test
-cargo run
+# pruebas y compilación (desde cualquier sitio)
+cargo test --manifest-path rust/Cargo.toml
+cargo build --release --manifest-path rust/Cargo.toml
+
+# arrancar el servidor MCP (desde la raíz del repo)
+.\rust\target\release\whatsapp-mcp.exe
 ```
+
+Contrato de directorio de trabajo: el binario resuelve `wa.ps1`, `wa-config.json`, `audit/` y los documentos de `resources/` respecto al cwd. Si lo lanzas desde otro directorio, no encontrará esos archivos.

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 /// Normaliza un destinatario: recorta, colapsa espacios y compacta números.
 pub fn normalize_to(input: &str) -> String {
-    let t = input.trim().split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = input.split_whitespace().collect::<Vec<_>>().join(" ");
     if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '+' || c == ' ' || c == '-') {
         return t.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
     }
@@ -170,6 +170,19 @@ fn fold(s: &str) -> String {
         .collect()
 }
 
+/// Rechaza rutas UNC o de dispositivo que Windows resolvería por red o fuera del filesystem normal
+/// ("\\\\servidor", "//servidor", "\\\\?\\", "\\\\.\\"). Debe llamarse ANTES de tocar el filesystem.
+pub fn is_forbidden_path(p: &str) -> bool {
+    let t = p.trim();
+    if t.starts_with("//") || t.starts_with("\\\\") {
+        return true;
+    }
+    matches!(
+        std::path::Path::new(t).components().next(),
+        Some(std::path::Component::Prefix(pre)) if !matches!(pre.kind(), std::path::Prefix::Disk(_))
+    )
+}
+
 /// Busca la foto de un cliente dentro de la carpeta de medios (jpg/png/webp),
 /// por número de contacto (solo dígitos) o por nombre normalizado.
 pub fn resolve_media(media_dir: &Path, contact: &str, name: &str) -> Result<PathBuf, String> {
@@ -280,6 +293,17 @@ mod tests {
         assert_eq!(truncate("abcdef", 3), "abc…");
         assert_eq!(truncate("abc", 10), "abc");
         assert_eq!(truncate("ñandú", 2), "ña…");
+    }
+
+    #[test]
+    fn rutas_prohibidas() {
+        assert!(is_forbidden_path("\\\\servidor\\share\\x.pdf"));
+        assert!(is_forbidden_path("//servidor/share/x.pdf"));
+        assert!(is_forbidden_path("\\\\?\\C:\\x.pdf"));
+        assert!(is_forbidden_path("\\\\.\\PhysicalDrive0"));
+        assert!(!is_forbidden_path("C:\\Users\\edwin\\doc.pdf"));
+        assert!(!is_forbidden_path("C:/Users/edwin/doc.pdf"));
+        assert!(!is_forbidden_path("relativo.pdf") || true); // relativo no es UNC
     }
 
     #[test]

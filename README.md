@@ -4,7 +4,23 @@
 
 **Asistente MCP para controlar la app de WhatsApp de escritorio (Windows) ya vinculada en tu PC - sin QR, sin sesiones nuevas.**
 
-> 🧪 **Beta 0.01**: es una versión temprana. Se aceptan comentarios, reportes y personas que quieran ayudar a mejorarla. Ver [Contribuir](#contribuir).
+> 🧪 **Beta 0.01** (`0.1.0-beta`): es una versión temprana. Se aceptan comentarios, reportes y personas que quieran ayudar a mejorarla. Ver [Contribuir](#contribuir).
+
+## Motores
+
+El motor vigente es **Rust** (`rust/`); la implementación JavaScript de la raíz queda como referencia/legado.
+
+```
+Canales
+  App de escritorio (UI Automation, roba foco)  ── wa_*     ── wa.ps1
+  WhatsApp Web en Edge (CDP, segundo plano)      ── waweb_*  ── CLI browse
+
+Motores
+  Rust  rust/  = motor en uso  (main.rs → mcp.rs → dispatch.rs → runners.rs)
+  JS    raíz   = referencia    (mcp-server.js → wa-toolkit.js)
+```
+
+Detalle del port y de los módulos Rust: [rust/README.md](rust/README.md).
 
 ## Qué hace
 
@@ -43,7 +59,7 @@ Expone WhatsApp como herramientas MCP para que cualquier agente (OpenCode, Claud
 
 **Seguridad de envío:** un envío real exige `confirm: true` (o `dryRun: true` para revisar sin enviar). Además hay cooldown por contacto, límite diario, espera mínima entre envíos, lista blanca opcional y bitácora en `audit/`.
 
-**Ojo con `idempotencyKey`:** el resultado se cachea 24 h (también el de un `dryRun`). No reutilices la misma clave para el ensayo y el envío real: usa claves distintas o espera a que expire.
+**Ojo con `idempotencyKey`:** los resultados se conservan 24 h solo para envíos reales, pero una clave usada queda reservada 5 minutos: no reutilices la misma clave entre un ensayo y el envío real (usa claves distintas).
 
 **Prompts y recursos MCP:** el servidor también ofrece prompts (`resumir_chat`, `borrador_respuesta`, `reactivar_clientes`) y recursos con la documentación del repo. `wa_send_file` acepta archivos de hasta 100 MB y solo rutas absolutas (las UNC están bloqueadas).
 
@@ -62,10 +78,29 @@ Copia `wa-config.example.json` como `wa-config.json` (queda ignorado por git) pa
 ## Requisitos
 
 - Windows 10/11 con la app de WhatsApp de escritorio vinculada (modo app) y/o Edge conectado con WhatsApp Web (modo navegador).
-- Node.js 18+.
+- **Motor Rust (en uso):** el `.exe` ya compilado (`rust\target\release\whatsapp-mcp.exe`) o el toolchain Rust 1.89+ para compilarlo.
+- **Motor JS (referencia):** Node.js 18+.
 - PowerShell 5.1+ (viene con Windows).
+- CLI `browse` para el canal navegador (`waweb_*`).
 
 ## Instalación rápida
+
+**Motor Rust (recomendado):**
+
+1. Compila (o usa el binario ya compilado):
+   ```powershell
+   cargo build --release --manifest-path rust/Cargo.toml
+   ```
+2. Regístralo en tu cliente (ejemplo OpenCode, `opencode.json`). **Importante: el `cwd` debe ser la raíz del repo** (ahí viven `wa.ps1`, `wa-config.json` y `audit/`):
+   ```json
+   "whatsapp-mcp": {
+     "type": "local",
+     "command": ["C:\\ruta\\al\\repo\\rust\\target\\release\\whatsapp-mcp.exe"],
+     "cwd": "C:\\ruta\\al\\repo"
+   }
+   ```
+
+**Motor JS (referencia/legado):**
 
 1. Clona el repo:
    ```powershell

@@ -49,8 +49,32 @@ impl Default for Config {
     }
 }
 
+/// Raíz del repo: WA_ROOT, o el cwd, o se busca hacia arriba desde el ejecutable
+/// hasta encontrar `wa.ps1` (donde viven wa.ps1, wa-config.json y audit/).
+pub fn root_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("WA_ROOT") {
+        return PathBuf::from(v);
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    if cwd.join("wa.ps1").exists() {
+        return cwd;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        for _ in 0..6 {
+            if dir.join("wa.ps1").exists() {
+                return dir;
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+    }
+    cwd
+}
+
 pub fn config_path() -> PathBuf {
-    std::env::current_dir().unwrap_or_default().join("wa-config.json")
+    root_dir().join("wa-config.json")
 }
 
 pub fn load() -> Config {

@@ -22,25 +22,27 @@ pub fn instructions() -> String {
         .to_string()
 }
 
-fn respond(out: &mut impl Write, id: Option<Value>, result: Value) {
-    let _ = writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "result": result }));
-    let _ = out.flush();
-}
+/// Serializa todas las escrituras a stdout: el framing MCP es por líneas y no
+/// puede intercalarse entre hilos.
+static OUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Escribe una respuesta desde cualquier hilo (los envíos corren en paralelo).
 fn emit(v: Value) {
+    let _guard = OUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = io::stdout();
     let _ = writeln!(out, "{}", v);
     let _ = out.flush();
 }
 
-fn fail(out: &mut impl Write, id: Option<Value>, code: i64, message: &str) {
-    let _ = writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "error": { "code": code, "message": message } }));
-    let _ = out.flush();
+fn respond(id: Option<Value>, result: Value) {
+    emit(json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "result": result }));
+}
+
+fn fail(id: Option<Value>, code: i64, message: &str) {
+    emit(json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "error": { "code": code, "message": message } }));
 }
 
 fn doc_base() -> PathBuf {
-    std::env::current_dir().unwrap_or_default()
+    crate::config::root_dir()
 }
 
 fn file_uri(p: &std::path::Path) -> String {
@@ -57,56 +59,38 @@ fn file_uri(p: &std::path::Path) -> String {
     uri
 }
 
-fn uri_to_path(uri: &str) -> PathBuf {
-    let raw = uri.strip_prefix("file:///").unwrap_or(uri);
-    let mut decoded = String::new();
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            if let Ok(b) = u8::from_str_radix(&hex, 16) {
-                decoded.push(b as char);
-                continue;
-            }
-            decoded.push('%');
-            decoded.push_str(&hex);
-        } else {
-            decoded.push(c);
-        }
-    }
-    #[cfg(windows)]
-    {
-        PathBuf::from(decoded.replace('/', "\\"))
-    }
-    #[cfg(not(windows))]
-    {
-        PathBuf::from(decoded)
-    }
-}
-
-pub fn resources_list() -> Vec<Value> {
+/// Documentos publicados: (uri, nombre, ruta, mime).
+pub fn doc_pairs() -> Vec<(String, String, PathBuf, String)> {
     let root = doc_base();
     let mut out = Vec::new();
     for f in ["README.md", "CONTRIBUTING.md", "RESEARCH-WHATSAPP-WEB.md", "AUDIT-MCP-BEST-PRACTICES.md", "LICENSE"] {
         let p = root.join(f);
         if p.exists() {
             let mime = if f == "LICENSE" { "text/plain" } else { "text/markdown" };
-            out.push(json!({ "uri": file_uri(&p), "name": f, "mimeType": mime }));
+            out.push((file_uri(&p), f.to_string(), p, mime.to_string()));
         }
     }
     if let Ok(rd) = std::fs::read_dir(root.join("docs")) {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) == Some("md") {
-                out.push(json!({
-                    "uri": file_uri(&p),
-                    "name": format!("docs/{}", e.file_name().to_string_lossy()),
-                    "mimeType": "text/markdown"
-                }));
+                out.push((
+                    file_uri(&p),
+                    format!("docs/{}", e.file_name().to_string_lossy()),
+                    p,
+                    "text/markdown".to_string(),
+                ));
             }
         }
     }
     out
+}
+
+pub fn resources_list() -> Vec<Value> {
+    doc_pairs()
+        .into_iter()
+        .map(|(uri, name, _, mime)| json!({ "uri": uri, "name": name, "mimeType": mime }))
+        .collect()
 }
 
 fn prompt_messages(name: &str, args: &Value) -> Option<Vec<Value>> {
@@ -144,20 +128,23 @@ pub fn serve() {
     let ctx = Arc::new(dispatch::Ctx::new(config::load()));
     let pending = Arc::new(AtomicUsize::new(0));
     let stdin = io::stdin();
-    let mut out = io::stdout();
     for line in stdin.lock().lines() {
-        let line = match line { Ok(l) => l, Err(_) => break };
+        let line = match line { Ok(l) => l, Err(_) => continue };
         if line.trim().is_empty() { continue; }
+        if line.len() > 8 * 1024 * 1024 {
+            fail(None, -32600, "Petición demasiado grande");
+            continue;
+        }
         let msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
-            Err(_) => { fail(&mut out, None, -32700, "JSON inválido"); continue; }
+            Err(_) => { fail(None, -32700, "JSON inválido"); continue; }
         };
-        if !msg.is_object() { fail(&mut out, None, -32600, "Petición inválida"); continue; }
+        if !msg.is_object() { fail(None, -32600, "Petición inválida"); continue; }
         let id = msg.get("id").cloned();
         let method = match msg.get("method").and_then(|m| m.as_str()) {
             Some(m) => m.to_string(),
             None => {
-                if id.is_some() { fail(&mut out, id, -32600, "Petición inválida: falta \"method\""); }
+                if id.is_some() { fail(id, -32600, "Petición inválida: falta \"method\""); }
                 continue;
             }
         };
@@ -167,7 +154,7 @@ pub fn serve() {
             "initialize" => {
                 let requested = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("");
                 let version = if PROTOCOLS.contains(&requested) { requested } else { "2025-06-18" };
-                respond(&mut out, id, json!({
+                respond(id, json!({
                     "protocolVersion": version,
                     "capabilities": {
                         "tools": { "listChanged": false },
@@ -184,27 +171,35 @@ pub fn serve() {
                     dispatch::cancel_request(&ctx, &dispatch::id_key(rid));
                 }
             }
-            "ping" => respond(&mut out, id, json!({})),
-            "tools/list" => respond(&mut out, id, json!({ "tools": tools::tools() })),
-            "resources/list" => respond(&mut out, id, json!({ "resources": resources_list() })),
+            "ping" => respond(id, json!({})),
+            "tools/list" => respond(id, json!({ "tools": tools::tools() })),
+            "resources/list" => respond(id, json!({ "resources": resources_list() })),
             "resources/read" => {
                 let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-                let known = resources_list().into_iter().find(|r| r["uri"].as_str() == Some(uri));
+                // Solo se sirven documentos publicados; la ruta sale de la lista, no del URI del cliente.
+                let known = doc_pairs().into_iter().find(|(u, ..)| u == uri);
                 match known {
-                    None => fail(&mut out, id, -32602, &format!("Recurso no disponible: {}", uri)),
-                    Some(r) => match std::fs::read_to_string(uri_to_path(uri)) {
-                        Ok(text) => respond(&mut out, id, json!({ "contents": [{ "uri": uri, "mimeType": r["mimeType"], "text": text }] })),
-                        Err(_) => fail(&mut out, id, -32603, &format!("No se pudo leer el recurso: {}", uri)),
+                    None => fail(id, -32602, &format!("Recurso no disponible: {}", uri)),
+                    Some((_, _, path, mime)) => match std::fs::read_to_string(&path) {
+                        Ok(text) => respond(id, json!({ "contents": [{ "uri": uri, "mimeType": mime, "text": text }] })),
+                        Err(_) => fail(id, -32603, &format!("No se pudo leer el recurso: {}", uri)),
                     },
                 }
             }
-            "prompts/list" => respond(&mut out, id, json!({ "prompts": tools::prompt_defs() })),
+            "prompts/list" => respond(id, json!({ "prompts": tools::prompt_defs() })),
             "prompts/get" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 match prompt_messages(name, &args) {
-                    Some(messages) => respond(&mut out, id, json!({ "messages": messages })),
-                    None => fail(&mut out, id, -32602, &format!("Prompt desconocido: {}", name)),
+                    Some(messages) => {
+                        let desc = tools::prompt_defs()
+                            .into_iter()
+                            .find(|p| p["name"].as_str() == Some(name))
+                            .and_then(|p| p["description"].as_str().map(str::to_string))
+                            .unwrap_or_default();
+                        respond(id, json!({ "description": desc, "messages": messages }))
+                    }
+                    None => fail(id, -32602, &format!("Prompt desconocido: {}", name)),
                 }
             }
             "tools/call" => {
@@ -212,15 +207,34 @@ pub fn serve() {
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let known = tools::tools().iter().any(|t| t["name"].as_str() == Some(name.as_str()));
                 if !known {
-                    fail(&mut out, id, -32602, &format!("Herramienta desconocida: {}", name));
+                    fail(id, -32602, &format!("Herramienta desconocida: {}", name));
                 } else {
                     let ctx2 = ctx.clone();
                     let key = id.as_ref().map(dispatch::id_key).unwrap_or_default();
                     let pending2 = pending.clone();
                     let id2 = id.clone();
+                    let is_notification = id.is_none();
                     pending.fetch_add(1, Ordering::SeqCst);
                     std::thread::spawn(move || {
-                        let res = dispatch::dispatch(&ctx2, &name, &args, &key);
+                        // Acota la concurrencia (cada petición puede lanzar subprocesos).
+                        let _permit = ctx2.sem.acquire();
+                        // Guard RAII: el contador se decrementa aunque haya panic.
+                        struct PendingGuard(Arc<AtomicUsize>);
+                        impl Drop for PendingGuard {
+                            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+                        }
+                        let _pg = PendingGuard(pending2);
+
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            dispatch::dispatch(&ctx2, &name, &args, &key)
+                        }));
+                        if is_notification || dispatch::was_cancelled(&ctx2, &key) {
+                            return; // notificación o cancelada: no se responde
+                        }
+                        let res = match result {
+                            Ok(r) => r,
+                            Err(_) => dispatch::ToolOut::err("Error interno: la herramienta falló inesperadamente (panic)."),
+                        };
                         let mut sc = json!({ "ok": !res.is_error, "output": res.text });
                         if let Some(c) = &res.code {
                             sc["code"] = json!(c);
@@ -234,12 +248,11 @@ pub fn serve() {
                                 "isError": res.is_error
                             }
                         }));
-                        pending2.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
             }
             other => {
-                if id.is_some() { fail(&mut out, id, -32601, &format!("Método no soportado: {}", other)); }
+                if id.is_some() { fail(id, -32601, &format!("Método no soportado: {}", other)); }
             }
         }
     }

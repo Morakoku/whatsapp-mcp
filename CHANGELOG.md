@@ -13,7 +13,9 @@ Primera versión pública (Beta 0.01).
 - `humanizer.js` (copy humano anti-bot) e `i18n.js` (etiquetas ES/EN).
 
 ### Motor Rust
-- `rust/`: port de `util`, `humanizer` e `i18n` con pruebas.
+- `rust/`: port completo del servidor MCP - `mcp.rs` (JSON-RPC por stdio, hilos por petición, cancelación), `dispatch.rs` (las 14 herramientas, reglas de envío, idempotencia, auditoría), `runners.rs` (subprocesos con timeout que mata el árbol y salida acotada), `config.rs`, `state.rs` (fail-closed y escritura atómica), `campaign.rs`, `util.rs`, `humanizer.rs`, `i18n.rs` y `tools.rs`.
+- Binario release optimizado (LTO+strip) de ~0,64 MB; probado en vivo (initialize, tools, resources, prompts y `wa_list_chats` real).
+- 37 pruebas Rust (30 unitarias + 7 de integración stdio).
 
 ### Empaquetado
 - `mcpb/manifest.json`, `smithery.yaml`, `server.json` y `docs/PUBLICACION.md`.

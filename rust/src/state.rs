@@ -36,7 +36,7 @@ pub struct State {
 }
 
 pub fn data_dir() -> PathBuf {
-    std::env::current_dir().unwrap_or_default().join("audit")
+    crate::config::root_dir().join("audit")
 }
 
 pub fn state_path() -> PathBuf {
@@ -44,19 +44,27 @@ pub fn state_path() -> PathBuf {
 }
 
 /// Carga el estado; normaliza contenido inválido (p.ej. `{}`, `null` o formato viejo).
-pub fn load() -> State {
-    let raw = std::fs::read_to_string(state_path()).ok();
-    match raw {
-        Some(txt) => serde_json::from_str(&txt).unwrap_or_default(),
-        None => State::default(),
+/// Devuelve también un error legible si el archivo existe pero no se pudo interpretar
+/// (para bloquear envíos en vez de reiniciar los límites en silencio).
+pub fn load() -> (State, Option<String>) {
+    match std::fs::read_to_string(state_path()) {
+        Ok(txt) => match serde_json::from_str(&txt) {
+            Ok(s) => (s, None),
+            Err(e) => (State::default(), Some(format!("wa-state.json ilegible: {e}"))),
+        },
+        Err(_) => (State::default(), None),
     }
 }
 
+/// Guarda el estado de forma atómica (temporal + rename) para no corromperlo a mitad de escritura.
 pub fn save(state: &State) {
     let dir = data_dir();
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(txt) = serde_json::to_string(state) {
-        let _ = std::fs::write(state_path(), txt);
+        let tmp = dir.join("wa-state.json.tmp");
+        if std::fs::write(&tmp, txt).is_ok() {
+            let _ = std::fs::rename(&tmp, state_path());
+        }
     }
 }
 

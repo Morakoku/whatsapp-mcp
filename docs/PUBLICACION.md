@@ -21,7 +21,7 @@ Guía para empaquetar y publicar el servidor MCP. Los empaquetados viven en el r
 4. Enviar a **mcp.so** y **glama.ai** (índices).
 5. Añadir el GIF demostrativo al README.
 
-Antes de empezar: la versión debe ser la misma en `package.json`, `mcpb/manifest.json`, `server.json` y el tag de git (`0.1.0-beta`).
+Antes de empezar: la versión debe ser la misma en `package.json`, `mcpb/manifest.json`, `server.json`, `rust/Cargo.toml` y el tag de git (`0.1.0-beta`).
 
 ---
 
@@ -48,7 +48,7 @@ Guarda el token npm como variable de entorno (`NPM_TOKEN`) o en `~/.npmrc`; nunc
 npm view whatsapp-mcp version
 ```
 
-Si el nombre ya existe y no es tuyo, hay que publicar con scope (`@morakoku/whatsapp-mcp`) y actualizar después `identifier` en `server.json`, el nombre en `mcpb/manifest.json` y este documento.
+El paquete se publica como `@morakoku/whatsapp-mcp` (el nombre simple `whatsapp-mcp` ya está ocupado en npm por otro proyecto). Si cambia el scope, actualiza `identifier` en `server.json`, el nombre en `mcpb/manifest.json` y este documento.
 
 ### Empaquetar y probar
 
@@ -125,9 +125,7 @@ Requisitos habituales: el paquete npm de la misma versión ya debe existir y el 
 
 ## 4. Smithery
 
-`smithery.yaml` define `startCommand` (stdio), un `configSchema` de ejemplo (`allowlist` opcional, `cooldownDays`, `dailyLimit`) y `commandFunction` que arranca `node mcp-server.js`.
-
-> Nota: el servidor lee hoy su configuración de `wa-config.json`; estos valores del esquema son documentales hasta que el servidor acepte env/args.
+`smithery.yaml` define `startCommand` (stdio) con un `commandFunction` que arranca `node mcp-server.js`. La configuración real del servidor se hace por `wa-config.json` (allowlist, cooldown, límite diario, horario de silencio…).
 
 ```powershell
 npm install -g @smithery/cli
@@ -136,7 +134,7 @@ smithery dev                    # prueba local con el startCommand
 smithery deploy                 # o conecta el repo desde smithery.ai
 ```
 
-También puedes desplegar desde el panel de https://smithery.ai conectando el repo de GitHub. Tras el deploy, prueba el servidor desde el playground de Smithery y revisa que el `configSchema` se muestre bien.
+También puedes desplegar desde el panel de https://smithery.ai conectando el repo de GitHub. Ten en cuenta que el servidor es Windows-first (PowerShell + UI Automation): el modo app solo funciona en una máquina Windows, así que confirma en el playground que Smithery lo admite como servidor local.
 
 ---
 
@@ -153,21 +151,21 @@ En ambos casos, lo importante es un README claro: qué hace, requisitos (Windows
 
 `mcpb/manifest.json` declara `server.type: node`, `entry_point: mcp-server.js` y `mcp_config` con `node ${__dirname}/mcp-server.js`.
 
-El bundle debe contener el runtime completo (manifest + `mcp-server.js`, `lib.js`, `wa.ps1`, `wa-toolkit.js`) en su raíz. Prepara un directorio temporal para no ensuciar el repo:
+El bundle debe contener el runtime completo (manifest + `mcp-server.js`, `lib.js`, `campaign.js`, `humanizer.js`, `i18n.js`, `wa.ps1`, `wa-toolkit.js`) en su raíz. Prepara un directorio temporal para no ensuciar el repo:
 
 ```powershell
 $stage = Join-Path $env:TEMP 'whatsapp-mcpb'
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item mcpb\manifest.json $stage
-Copy-Item mcp-server.js, lib.js, wa.ps1, wa-toolkit.js $stage
+Copy-Item mcp-server.js, lib.js, campaign.js, humanizer.js, i18n.js, wa.ps1, wa-toolkit.js $stage
 ```
 
-Valida y empaqueta con el CLI oficial (repo `modelcontextprotocol/mcpb`; el nombre exacto del paquete npx puede variar, revisa su README):
+Valida y empaqueta con el CLI oficial (paquete `@anthropic-ai/mcpb`, bin `mcpb`; revisa su README por si cambia el nombre):
 
 ```powershell
-npx @modelcontextprotocol/mcpb validate $stage
-npx @modelcontextprotocol/mcpb pack $stage
+npx @anthropic-ai/mcpb validate $stage
+npx @anthropic-ai/mcpb pack $stage
 ```
 
 Prueba final: instala el `.mcpb` generado en Claude Desktop (Ajustes → Extensiones → instalar desde archivo) o en otro cliente compatible, y pide una herramienta `wa_help`.
@@ -194,7 +192,7 @@ Prueba final: instala el `.mcpb` generado en Claude Desktop (Ajustes → Extensi
 
 ## 8. Checklist de release
 
-- [ ] Versión idéntica en `package.json`, `server.json`, `mcpb/manifest.json` y tag de git.
+- [ ] Versión idéntica en `package.json`, `server.json`, `mcpb/manifest.json`, `rust/Cargo.toml` y tag de git.
 - [ ] `npm test` y `npm run check` en verde.
 - [ ] `npm publish --tag beta` y paquete visible en npm.
 - [ ] `mcp-publisher publish` y servidor visible en el registro oficial.

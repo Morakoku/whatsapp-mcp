@@ -1,4 +1,6 @@
-# Auditoría de whatsapp-mcp contra las guías de MCP
+# Auditoría del servidor JS de whatsapp-mcp contra las guías de MCP
+
+> El motor vigente es Rust (`rust/`); este documento conserva la auditoría del servidor JS original como referencia.
 
 Fecha: 2026-12-16 · Versión auditada: Beta 0.01 (`0.1.0-beta`)
 Guías:
@@ -42,4 +44,4 @@ Guías:
 - Envío de archivos: el diálogo nativo de archivos no se abre desde acciones UIA en este equipo; `wa_send_file` funciona donde el diálogo sea accesible. Alternativa probada: windows-mcp.
 - Búsqueda dentro de chats y descarga de media pendientes (issues abiertos).
 - La app debe estar abierta; el control toma el foco del escritorio unos segundos (propio de UI Automation).
-- Pruebas en vivo de v0.2.0: el escritorio no se tocó durante esta actualización (usuario ausente). Re-probar `wa_list_chats` y `wa_read_chat` al reiniciar el MCP.
+- Pruebas en vivo (versión JS): el escritorio no se tocó durante esta actualización (usuario ausente). Re-probar `wa_list_chats` y `wa_read_chat` al reiniciar el MCP.
