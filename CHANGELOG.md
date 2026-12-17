@@ -1,0 +1,22 @@
+# Changelog
+
+## [0.1.0-beta] - 2026-12-16
+
+Primera versión pública (Beta 0.01).
+
+### Herramientas MCP
+- Modo app de escritorio (UI Automation): `wa_open_app`, `wa_list_chats`, `wa_search_chats`, `wa_open_chat`, `wa_read_chat`, `wa_send_text`, `wa_send_file`.
+- Modo navegador en segundo plano (CDP): `waweb_open`, `waweb_list_chats`, `waweb_read_chat`, `waweb_send_text`.
+- `wa_help` (tutorial) y `wa_status` (diagnóstico).
+- Recursos MCP (documentación del repo) y prompts (`resumir_chat`, `borrador_respuesta`, `reactivar_clientes`).
+
+### Seguridad
+- Confirmación obligatoria para envíos (`confirm: true` o `dryRun: true`).
+- Lista blanca opcional, cooldown por contacto, límite diario, espera mínima y horario de silencio.
+- Bitácora de auditoría con rotación.
+- Verificación del destinatario antes de escribir y del envío después.
+
+### Calidad
+- `lib.js` con utilidades puras y pruebas unitarias (`node --test`).
+- CI en GitHub Actions (sintaxis, pruebas y parseo de PowerShell).
+- Códigos de error estables `WA_*`, contenido estructurado y anotaciones MCP.
