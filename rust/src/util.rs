@@ -139,6 +139,7 @@ pub fn clean_chat_line(line: &str) -> String {
             }
         }
     }
+    n = strip_trailing_time(&n);
     n
 }
 
@@ -270,6 +271,8 @@ mod tests {
         assert_eq!(clean_chat_line("1 unread message Juan 4:15 PM hola"), "Juan 4:15 PM hola");
         assert_eq!(clean_chat_line("View status Carlos 2:49 PM Me avisa"), "Carlos 2:49 PM Me avisa");
         assert_eq!(clean_chat_line("2 mensajes no leídos Ana 9:05 a.m. ¿hola?"), "Ana 9:05 a.m. ¿hola?");
+        assert_eq!(clean_chat_line("Juan 10:05 AM"), "Juan");
+        assert_eq!(clean_chat_line("Juan 10:05 a.m."), "Juan");
     }
 
     #[test]

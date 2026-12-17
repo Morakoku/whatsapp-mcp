@@ -2,10 +2,12 @@
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::tools;
+use crate::{config, dispatch, tools};
 
 pub const PROTOCOLS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 pub const SERVER_NAME: &str = "whatsapp-mcp";
@@ -22,6 +24,13 @@ pub fn instructions() -> String {
 
 fn respond(out: &mut impl Write, id: Option<Value>, result: Value) {
     let _ = writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "result": result }));
+    let _ = out.flush();
+}
+
+/// Escribe una respuesta desde cualquier hilo (los envíos corren en paralelo).
+fn emit(v: Value) {
+    let mut out = io::stdout();
+    let _ = writeln!(out, "{}", v);
     let _ = out.flush();
 }
 
@@ -129,15 +138,11 @@ fn prompt_messages(name: &str, args: &Value) -> Option<Vec<Value>> {
     Some(vec![json!({ "role": "user", "content": { "type": "text", "text": text } })])
 }
 
-fn text_result(text: &str, is_error: bool) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "structuredContent": { "ok": !is_error, "output": text },
-        "isError": is_error
-    })
-}
+fn _unused() {}
 
 pub fn serve() {
+    let ctx = Arc::new(dispatch::Ctx::new(config::load()));
+    let pending = Arc::new(AtomicUsize::new(0));
     let stdin = io::stdin();
     let mut out = io::stdout();
     for line in stdin.lock().lines() {
@@ -174,7 +179,11 @@ pub fn serve() {
                 }));
             }
             "notifications/initialized" | "initialized" => {}
-            "notifications/cancelled" => { /* se implementará con el despacho de herramientas */ }
+            "notifications/cancelled" => {
+                if let Some(rid) = params.get("requestId") {
+                    dispatch::cancel_request(&ctx, &dispatch::id_key(rid));
+                }
+            }
             "ping" => respond(&mut out, id, json!({})),
             "tools/list" => respond(&mut out, id, json!({ "tools": tools::tools() })),
             "resources/list" => respond(&mut out, id, json!({ "resources": resources_list() })),
@@ -199,23 +208,43 @@ pub fn serve() {
                 }
             }
             "tools/call" => {
-                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let known = tools::tools().iter().any(|t| t["name"].as_str() == Some(name));
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let known = tools::tools().iter().any(|t| t["name"].as_str() == Some(name.as_str()));
                 if !known {
                     fail(&mut out, id, -32602, &format!("Herramienta desconocida: {}", name));
-                } else if name == "wa_help" {
-                    respond(&mut out, id, text_result(&instructions(), false));
                 } else {
-                    let text = format!(
-                        "[WA_NOT_IMPLEMENTED] La herramienta {} aún no está portada al motor Rust; usa la versión JS de momento.",
-                        name
-                    );
-                    respond(&mut out, id, text_result(&text, true));
+                    let ctx2 = ctx.clone();
+                    let key = id.as_ref().map(dispatch::id_key).unwrap_or_default();
+                    let pending2 = pending.clone();
+                    let id2 = id.clone();
+                    pending.fetch_add(1, Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        let res = dispatch::dispatch(&ctx2, &name, &args, &key);
+                        let mut sc = json!({ "ok": !res.is_error, "output": res.text });
+                        if let Some(c) = &res.code {
+                            sc["code"] = json!(c);
+                        }
+                        emit(json!({
+                            "jsonrpc": "2.0",
+                            "id": id2.unwrap_or(Value::Null),
+                            "result": {
+                                "content": [{ "type": "text", "text": res.text }],
+                                "structuredContent": sc,
+                                "isError": res.is_error
+                            }
+                        }));
+                        pending2.fetch_sub(1, Ordering::SeqCst);
+                    });
                 }
             }
             other => {
                 if id.is_some() { fail(&mut out, id, -32601, &format!("Método no soportado: {}", other)); }
             }
         }
+    }
+    // stdin cerrado: esperar a que terminen las peticiones en vuelo
+    while pending.load(Ordering::SeqCst) > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
