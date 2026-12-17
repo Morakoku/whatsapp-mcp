@@ -13,7 +13,9 @@
 
 > 🧪 **Beta 0.01** (`0.1.0-beta`): es una versión temprana. Se aceptan comentarios, reportes y personas que quieran ayudar a mejorarla. Ver [Contribuir](#contribuir).
 
-> 🎬 **GIF demostrativo: próximamente.** Se grabará solo la ventana del agente (WhatsApp queda fuera de cámara). Guion y cómo grabarlo en [docs/DEMO.md](docs/DEMO.md).
+![Demo: leer, enviar con dryRun y planificar una campaña](assets/demo.gif)
+
+> 🎬 Animación ilustrativa con datos ficticios (sin ningún contacto real). Si quieres una grabación real de pantalla, el guion y cómo grabarlo están en [docs/DEMO.md](docs/DEMO.md).
 
 ## Motores y canales
 
