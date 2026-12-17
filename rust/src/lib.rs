@@ -7,3 +7,4 @@
 pub mod util;
 pub mod humanizer;
 pub mod i18n;
+pub mod campaign;

@@ -1,6 +1,6 @@
 # Auditoría de whatsapp-mcp contra las guías de MCP
 
-Fecha: 2026-12-16 · Versión auditada: v0.2.0
+Fecha: 2026-12-16 · Versión auditada: Beta 0.01 (`0.1.0-beta`)
 Guías:
 - MCP oficial (Tools): https://modelcontextprotocol.io/docs/concepts/tools
 - "Writing effective tools for agents": https://www.anthropic.com/engineering/writing-tools-for-agents
@@ -20,7 +20,7 @@ Guías:
 | Errores de protocolo solo para peticiones inválidas | ✅ | herramienta desconocida → `-32602`; método no soportado → `-32601` |
 | Errores de ejecución con `isError:true` y feedback accionable | ✅ | falta `to`/`text`/`path` o archivo inexistente → mensaje con ejemplo |
 | Validar todas las entradas | ✅ | `dispatch()` valida tipos y existencia de archivo |
-| Limitar frecuencia de invocaciones | ✅ | mínimo 2 s entre envíos reales (`MIN_SEND_INTERVAL_MS`) |
+| Limitar frecuencia de invocaciones | ✅ | mínimo 2 s entre envíos reales (`minSendIntervalMs` de `wa-config.json`) |
 | Sanear salidas | ✅ (parcial) | se devuelve texto de la app acotado a 4000 chars |
 | Registrar uso para auditoría | ✅ | `audit/whatsapp-mcp-audit.jsonl` (envíos y dry-runs: hora, herramienta, destinatario, estado) |
 | Humano en el bucle para operaciones sensibles | ✅ (informativo) | `destructiveHint` + opción `dryRun` en envíos |
@@ -29,10 +29,10 @@ Guías:
 
 | Principio | Estado | Nota |
 |---|---|---|
-| Pocas herramientas, orientadas a flujos | ✅ | 10 herramientas con propósito claro (6 app + 4 navegador) |
+| Pocas herramientas, orientadas a flujos | ✅ | 14 herramientas con propósito claro (app + navegador + campañas + ayuda) |
 | Namespacing | ✅ | prefijo `wa_` |
 | Contexto significativo, no IDs crípticos | ✅ | nombres de contacto, horas, estados |
-| Eficiencia de tokens (límites/paginación) | ✅ | `read.last` acotado a 1-50; chats a 40 líneas |
+| Eficiencia de tokens (límites/paginación) | ✅ | `read.last` 1-50; `wa_list_chats` con `limit`/`offset` (máx. 100) |
 | Descripciones que digan cuándo usar y qué devuelven | ✅ | en cada `description` |
 | Errores que guíen la corrección | ✅ | mensajes con formato de ejemplo |
 | `response_format` (concise/detailed) | ⏳ opcional | futuro si hace falta |
@@ -40,6 +40,6 @@ Guías:
 ## Límites conocidos
 
 - Envío de archivos: el diálogo nativo de archivos no se abre desde acciones UIA en este equipo; `wa_send_file` funciona donde el diálogo sea accesible. Alternativa probada: windows-mcp.
-- Sin paginación real en `wa_list_chats` (tope 40) ni búsqueda dentro de chats todavía.
+- Búsqueda dentro de chats y descarga de media pendientes (issues abiertos).
 - La app debe estar abierta; el control toma el foco del escritorio unos segundos (propio de UI Automation).
 - Pruebas en vivo de v0.2.0: el escritorio no se tocó durante esta actualización (usuario ausente). Re-probar `wa_list_chats` y `wa_read_chat` al reiniciar el MCP.

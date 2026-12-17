@@ -30,6 +30,7 @@ Expone WhatsApp como herramientas MCP para que cualquier agente (OpenCode, Claud
 | `wa_read_chat` | `to`, `last` (1-50) | Solo lectura |
 | `wa_send_text` | `to`, `text`, `dryRun`, `confirm`, `idempotencyKey` | Destructiva (envía) |
 | `wa_send_file` | `to`, `path`, `caption`, `dryRun`, `confirm`, `idempotencyKey` | Destructiva (envía) |
+| `wa_campaign_plan` | `clients[]`, `template`, `variants`, `cooldownDays`, `maxPerDay`, `minGapSeconds`, `maxGapSeconds`, `quietHours` | Planifica campañas (no envía) |
 
 **Modo navegador (`waweb_*`, segundo plano):**
 
@@ -41,6 +42,12 @@ Expone WhatsApp como herramientas MCP para que cualquier agente (OpenCode, Claud
 | `waweb_send_text` | `to`, `text`, `dryRun`, `confirm`, `idempotencyKey` | Destructiva (envía) |
 
 **Seguridad de envío:** un envío real exige `confirm: true` (o `dryRun: true` para revisar sin enviar). Además hay cooldown por contacto, límite diario, espera mínima entre envíos, lista blanca opcional y bitácora en `audit/`.
+
+**Ojo con `idempotencyKey`:** el resultado se cachea 24 h (también el de un `dryRun`). No reutilices la misma clave para el ensayo y el envío real: usa claves distintas o espera a que expire.
+
+**Prompts y recursos MCP:** el servidor también ofrece prompts (`resumir_chat`, `borrador_respuesta`, `reactivar_clientes`) y recursos con la documentación del repo. `wa_send_file` acepta archivos de hasta 100 MB y solo rutas absolutas (las UNC están bloqueadas).
+
+**Modo navegador:** `waweb_*` requiere el CLI `browse` instalado (`~/.local/bin/browse.exe`) y Edge conectado; si falta, las herramientas devuelven un error explicativo y el resto sigue funcionando.
 
 ## Configuración
 
@@ -99,6 +106,15 @@ Copia `wa-config.example.json` como `wa-config.json` (queda ignorado por git) pa
 - El envío de archivos por el CLI requiere que el diálogo nativo de archivos sea accesible; en algunos equipos no lo es (se usa el canal navegador u otra herramienta de escritorio).
 - La lectura de texto en el navegador se hace del DOM renderizado (el contenido de IndexedDB está cifrado por WhatsApp).
 - Es Windows-first.
+
+## Solución de problemas
+
+- **«Ventana de WhatsApp no encontrada»** - abre la app con `wa_open_app` (o a mano) y reintenta.
+- **«El chat abierto no parece ser X»** - usa el nombre exacto como aparece en `wa_list_chats` (o el número completo).
+- **«No se encontró la caja de mensaje»** - cierra modales/ventanas emergentes de WhatsApp y reintenta.
+- **«CLI browse no encontrado»** - instala `browse` o define `BROWSE_BIN` con su ruta; el modo navegador no funciona sin él.
+- **La ventana no recibe foco** - evita usar el mouse/teclado mientras el MCP opera la app (toma el control unos segundos).
+- **Un envío no aparece** - usa `wa_read_chat` para verificarlo o repite con `dryRun: true` para inspeccionar el texto.
 
 ## Contribuir
 

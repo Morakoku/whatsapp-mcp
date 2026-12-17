@@ -5,6 +5,9 @@ on:
     branches: [master, main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: windows-latest
@@ -13,7 +16,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Syntax check
+      - name: Syntax check (todos los módulos)
         run: npm run check
       - name: Unit tests
         run: npm test
@@ -24,3 +27,21 @@ jobs:
           $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\wa.ps1", [ref]$tokens, [ref]$errors)
           if ($errors -and $errors.Count) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
           Write-Host "wa.ps1: sintaxis OK"
+      - name: Smoke test MCP (initialize + tools/list)
+        shell: pwsh
+        run: |
+          $lines = @('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}','{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
+          $out = $lines | node mcp-server.js
+          $init = $out[0] | ConvertFrom-Json
+          if ($init.result.serverInfo.name -ne 'whatsapp-mcp') { throw 'initialize inesperado' }
+          $tools = ($out[1] | ConvertFrom-Json).result.tools
+          if ($tools.Count -lt 10) { throw "pocas herramientas: $($tools.Count)" }
+          Write-Host "MCP OK: $($tools.Count) herramientas"
+
+  rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo test
+        run: cargo test --manifest-path rust/Cargo.toml

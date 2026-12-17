@@ -56,13 +56,25 @@ Exposes WhatsApp as MCP tools so any agent (OpenCode, Claude Code, ...) can read
 
 Copy `wa-config.example.json` to `wa-config.json` (git-ignored) to tune `allowlist`, `cooldownHoursPerContact`, `dailyLimitPerContact`, `quietHours`, timeouts and audit rotation.
 
+## Good uses
+
+- "Read this contact's messages and summarize what they asked for."
+- "Send this customer the PDF invoice with a short note." (use `dryRun` first)
+- "Tell me which unread messages I have."
+
+**Tips:** pass the contact as it appears in WhatsApp ("@contact" or "+57 300 000 0000"); use `dryRun: true` to check the text before sending; every real send is logged in `audit/`; there is a 2 s minimum between sends.
+
 ## How it works
 
-- `wa.ps1` - desktop app control through UI Automation.
-- `mcp-server.js` - the MCP stdio server (schemas, annotations, validation, rate limiting, audit log).
-- `lib.js` - pure helpers, unit tested.
+- `wa.ps1` - desktop app control via UI Automation.
+- `mcp-server.js` - the MCP stdio server (strict schemas, annotations, validation, rate limits, audit log).
 - `wa-toolkit.js` - WhatsApp Web browser helpers.
-- Docs: [RESEARCH-WHATSAPP-WEB.md](RESEARCH-WHATSAPP-WEB.md), [AUDIT-MCP-BEST-PRACTICES.md](AUDIT-MCP-BEST-PRACTICES.md), [docs/WHATSAPP-BUSINESS-PAGO-VS-GRATIS.md](docs/WHATSAPP-BUSINESS-PAGO-VS-GRATIS.md).
+- `lib.js` - pure helpers with unit tests.
+- `campaign.js` - re-engagement campaign planner (only customers who wrote before) - see [docs/CAMPANAS.md](docs/CAMPANAS.md).
+- `i18n.js` - ES/EN WhatsApp UI labels and language detection.
+- `mcpb/`, `smithery.yaml`, `server.json` - MCP packaging - see [docs/PUBLICACION.md](docs/PUBLICACION.md).
+- `tests/` - `node --test tests/`.
+- Technical docs: [RESEARCH-WHATSAPP-WEB.md](RESEARCH-WHATSAPP-WEB.md), [AUDIT-MCP-BEST-PRACTICES.md](AUDIT-MCP-BEST-PRACTICES.md), [docs/WHATSAPP-BUSINESS-PAGO-VS-GRATIS.md](docs/WHATSAPP-BUSINESS-PAGO-VS-GRATIS.md).
 
 ## Known limitations
 
