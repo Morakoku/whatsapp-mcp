@@ -33,18 +33,38 @@ const DEFAULTS = {
 function loadConfig() {
   let raw = {};
   try { raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch { }
-  return {
+  const cfg = {
     ...DEFAULTS, ...raw,
     quietHours: { ...DEFAULTS.quietHours, ...(raw.quietHours || {}) },
     timeouts: { ...DEFAULTS.timeouts, ...(raw.timeouts || {}) },
     audit: { ...DEFAULTS.audit, ...(raw.audit || {}) }
   };
+  // Coerción de tipos: una config inválida no debe desactivar reglas en silencio.
+  cfg.allowlist = Array.isArray(cfg.allowlist) ? cfg.allowlist.map(String) : [];
+  cfg.allowedRoots = Array.isArray(cfg.allowedRoots) ? cfg.allowedRoots.map(String) : [];
+  const num = (v, def) => { const n = Number(v); return Number.isFinite(n) ? n : def; };
+  cfg.cooldownHoursPerContact = Math.max(0, num(cfg.cooldownHoursPerContact, DEFAULTS.cooldownHoursPerContact));
+  cfg.dailyLimitPerContact = Math.max(1, num(cfg.dailyLimitPerContact, DEFAULTS.dailyLimitPerContact));
+  cfg.minSendIntervalMs = Math.max(0, num(cfg.minSendIntervalMs, DEFAULTS.minSendIntervalMs));
+  cfg.quietHours.enabled = cfg.quietHours.enabled === true;
+  cfg.quietHours.start = Math.min(23, Math.max(0, num(cfg.quietHours.start, 20)));
+  cfg.quietHours.end = Math.min(23, Math.max(0, num(cfg.quietHours.end, 7)));
+  cfg.timeouts.appMs = Math.max(1000, num(cfg.timeouts.appMs, DEFAULTS.timeouts.appMs));
+  cfg.timeouts.browseMs = Math.max(1000, num(cfg.timeouts.browseMs, DEFAULTS.timeouts.browseMs));
+  cfg.audit.maxBytes = Math.max(1024, num(cfg.audit.maxBytes, DEFAULTS.audit.maxBytes));
+  cfg.audit.keepFiles = Math.max(1, num(cfg.audit.keepFiles, DEFAULTS.audit.keepFiles));
+  return cfg;
 }
 const CONFIG = loadConfig();
 
 function loadState() {
-  try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); }
-  catch (e) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    const st = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    st.contacts = st.contacts && typeof st.contacts === 'object' && !Array.isArray(st.contacts) ? st.contacts : {};
+    st.idem = st.idem && typeof st.idem === 'object' && !Array.isArray(st.idem) ? st.idem : {};
+    return st;
+  } catch (e) {
     if (fs.existsSync(STATE_FILE)) STATE_ERROR = e.message;
     return { contacts: {}, idem: {} };
   }
@@ -58,6 +78,12 @@ function contactKey(to) {
   const n = normalizeTo(to);
   const digits = n.replace(/\D/g, '');
   return digits.length >= 6 ? digits : n.toLowerCase();
+}
+
+// Día en hora LOCAL (el límite diario no debe reiniciarse a medianoche UTC).
+function localDayKey(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
 // Serializa los envíos: evita carreras entre comprobación y registro de límites.
@@ -189,7 +215,7 @@ function checkContactPolicy(to) {
       return { ok: false, error: `Cooldown activo para ${contact}: espera ${(CONFIG.cooldownHoursPerContact - hours).toFixed(1)} h más (o usa dryRun).` };
     }
   }
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDayKey();
   if (rec && rec.day === today && rec.count >= CONFIG.dailyLimitPerContact) {
     return { ok: false, error: `Límite diario alcanzado para ${contact} (${CONFIG.dailyLimitPerContact} mensajes hoy).` };
   }
@@ -204,7 +230,7 @@ function checkContactPolicy(to) {
 
 function registerSend(contact) {
   const key = contactKey(contact);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDayKey();
   const rec = STATE.contacts[key] || { lastAt: 0, day: '', count: 0 };
   if (rec.day !== today) { rec.day = today; rec.count = 0; }
   rec.lastAt = Date.now();
@@ -213,25 +239,54 @@ function registerSend(contact) {
   saveState();
 }
 
+// --- Idempotencia ---
+// - Nunca se cachean dry-runs (un dryRun no debe impedir el envío real).
+// - Los errores se cachean poco tiempo (permite reintentar) y los éxitos 24 h.
+// - La clave se reserva antes de ejecutar para que dos llamadas concurrentes no dupliquen.
+const IDEM_OK_MS = 24 * 3600 * 1000;
+const IDEM_ERR_MS = 10 * 60 * 1000;
+const IDEM_PENDING_MS = 5 * 60 * 1000;
+
 function idemLookup(key) {
   if (!key) return null;
   const e = STATE.idem[key];
-  if (e && Date.now() - e.ts < 24 * 3600 * 1000) return e;
+  if (!e) return null;
+  const ttl = e.pending ? IDEM_PENDING_MS : (e.isError ? IDEM_ERR_MS : IDEM_OK_MS);
+  if (Date.now() - e.ts < ttl) return e;
+  delete STATE.idem[key];
   return null;
+}
+function idemReserve(key) {
+  if (!key) return;
+  STATE.idem[key] = { ts: Date.now(), pending: true };
+  saveState();
 }
 function idemStore(key, result) {
   if (!key) return;
   STATE.idem[key] = { ts: Date.now(), isError: !!result.isError, text: truncate(result.text, 2000) };
-  const keys = Object.keys(STATE.idem);
-  if (keys.length > 500) delete STATE.idem[keys[0]];
+  // Poda: primero las expiradas y, si supera el tope, las más antiguas por ts.
+  const now = Date.now();
+  const entries = Object.entries(STATE.idem);
+  for (const [k, e] of entries) {
+    const ttl = e.pending ? IDEM_PENDING_MS : (e.isError ? IDEM_ERR_MS : IDEM_OK_MS);
+    if (now - (e.ts || 0) > ttl) delete STATE.idem[k];
+  }
+  const rest = Object.entries(STATE.idem);
+  if (rest.length > 500) {
+    rest.sort((a, b) => (a[1].ts || 0) - (b[1].ts || 0));
+    for (let i = 0; i < rest.length - 500; i++) delete STATE.idem[rest[i][0]];
+  }
   saveState();
 }
 
 let lastSendAt = 0;
 async function throttleSend() {
-  const wait = CONFIG.minSendIntervalMs - (Date.now() - lastSendAt);
+  const last = Math.max(lastSendAt, Number(STATE.lastSendAt) || 0);
+  const wait = CONFIG.minSendIntervalMs - (Date.now() - last);
   if (wait > 0) await new Promise(r => setTimeout(r, wait));
   lastSendAt = Date.now();
+  STATE.lastSendAt = lastSendAt;
+  saveState();
 }
 
 const INSTRUCTIONS =
@@ -464,7 +519,10 @@ function sendGate(a) {
     return invalid('Envío bloqueado: pasa dryRun:true para revisar sin enviar, o confirm:true para enviar de verdad.');
   }
   const idem = idemLookup(a.idempotencyKey);
-  if (idem) return { cached: true, isError: !!idem.isError, text: `[WA_IDEMPOTENT] Resultado previo para idempotencyKey "${a.idempotencyKey}": ${idem.text}` };
+  if (idem) {
+    if (idem.pending) return { cached: true, isError: true, text: `[WA_IDEMPOTENT] Ya hay un envío en curso para idempotencyKey "${a.idempotencyKey}".` };
+    return { cached: true, isError: !!idem.isError, text: `[WA_IDEMPOTENT] Resultado previo para idempotencyKey "${a.idempotencyKey}": ${idem.text}` };
+  }
   return null;
 }
 
@@ -483,9 +541,10 @@ async function dispatch(name, a = {}, reqId) {
   if (name === 'wa_send_file') {
     const e = requireStr(a, 'path', 'Debe ser una ruta absoluta existente.');
     if (e) return e;
+    // Rechazar UNC/dispositivo ANTES de tocar el filesystem (evita autenticación SMB/NTLM).
+    if (/^\\\\/.test(a.path)) return invalid('Las rutas UNC o de dispositivo (\\\\servidor, \\\\?\\, \\\\.\\) no están permitidas.');
     const v = validFilePath(a.path);
     if (!v.ok) return invalid(v.error);
-    if (/^\\\\/.test(a.path)) return invalid('Las rutas UNC (\\\\servidor\\...) no están permitidas.');
     const roots = Array.isArray(CONFIG.allowedRoots) ? CONFIG.allowedRoots : [];
     if (roots.length) {
       const abs = path.resolve(a.path).toLowerCase();
@@ -504,6 +563,8 @@ async function dispatch(name, a = {}, reqId) {
   if (realSend) {
     const pol = checkContactPolicy(a.to);
     if (!pol.ok) return invalid(pol.error);
+    idemReserve(a.idempotencyKey);
+    await throttleSend();
   }
 
   let args;
@@ -597,20 +658,19 @@ ${finalStep}
 
   let res = wawebRun ? await wawebRun : await runWa(args, reqId);
 
-  // Verificación post-envío en modo app: releer el chat y comprobar el texto
+  // Verificación post-envío (solo app): releer el chat y comprobar el texto.
+  // El envío se contabiliza igual: la verificación nunca afecta a cooldown/límite diario.
   if (!res.isError && name === 'wa_send_text' && a.dryRun !== true) {
     const chk = await runWa(['read', '-To', a.to, '-Last', '3'], reqId);
-    const needle = a.text.slice(0, 30);
-    if (!chk.isError && !chk.text.includes(needle)) {
-      res = { isError: true, text: `[WA_UNVERIFIED] Se pulsó enviar pero el mensaje no aparece en el chat: ${truncate(res.text, 300)}` };
-    } else {
-      res = { ...res, text: res.text + ' (verificado en el chat)' };
-    }
+    const norm = (s) => String(s || '').replace(/\s+/g, ' ').toLowerCase();
+    const needle = norm(a.text).slice(0, 30);
+    const verified = !chk.isError && norm(chk.text).includes(needle);
+    res = { ...res, text: res.text + (verified ? ' (verificado en el chat)' : ' (aviso: no se pudo verificar el mensaje en el chat)') };
   }
 
   if (realSend && !res.isError) registerSend(a.to);
+  if (isSend && a.dryRun !== true) idemStore(a.idempotencyKey, res);
   if (isSend) {
-    idemStore(a.idempotencyKey, res);
     audit({
       tool: name, to: a.to, path: a.path, caption: a.caption, dryRun: a.dryRun === true,
       text: typeof a.text === 'string' ? truncate(a.text, 500) : undefined,
@@ -630,14 +690,14 @@ function listDocs() {
   const root = __dirname;
   for (const f of ['README.md', 'CONTRIBUTING.md', 'RESEARCH-WHATSAPP-WEB.md', 'AUDIT-MCP-BEST-PRACTICES.md', 'LICENSE']) {
     const p = path.join(root, f);
-    if (fs.existsSync(p)) docs.push({ uri: 'file:///' + p.replace(/\\/g, '/'), name: f, mimeType: f === 'LICENSE' ? 'text/plain' : 'text/markdown' });
+    if (fs.existsSync(p)) docs.push({ uri: encodeURI('file:///' + p.replace(/\\/g, '/')), name: f, mimeType: f === 'LICENSE' ? 'text/plain' : 'text/markdown' });
   }
   const docsDir = path.join(root, 'docs');
   try {
     for (const f of fs.readdirSync(docsDir)) {
       if (!f.endsWith('.md')) continue;
       const p = path.join(docsDir, f);
-      docs.push({ uri: 'file:///' + p.replace(/\\/g, '/'), name: 'docs/' + f, mimeType: 'text/markdown' });
+      docs.push({ uri: encodeURI('file:///' + p.replace(/\\/g, '/')), name: 'docs/' + f, mimeType: 'text/markdown' });
     }
   } catch { }
   return docs;
@@ -669,16 +729,30 @@ function fail(msg, code, message) {
 
 const rl = readline.createInterface({ input: process.stdin, terminal: false });
 let pending = 0;
+const cancelled = new Set();
+const SUPPORTED_PROTOCOLS = ['2024-11-05', '2025-03-26', '2025-06-18'];
 rl.on('line', async (line) => {
   if (!line.trim()) return;
   let msg;
-  try { msg = JSON.parse(line); } catch { return; }
+  try { msg = JSON.parse(line); } catch {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'JSON inválido' } }) + '\n');
+    return;
+  }
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Petición inválida' } }) + '\n');
+    return;
+  }
   const { method, params } = msg;
   const reqId = msg.id;
+  if (method === undefined) {
+    if (reqId !== undefined) fail(msg, -32600, 'Petición inválida: falta "method"');
+    return;
+  }
 
   if (method === 'initialize') {
+    const requested = params && params.protocolVersion;
     respond(msg, {
-      protocolVersion: (params && params.protocolVersion) || '2024-11-05',
+      protocolVersion: SUPPORTED_PROTOCOLS.includes(requested) ? requested : '2025-06-18',
       capabilities: {
         tools: { listChanged: false },
         resources: { listChanged: false, subscribe: false },
@@ -691,6 +765,7 @@ rl.on('line', async (line) => {
     // notificación: sin respuesta
   } else if (method === 'notifications/cancelled') {
     const rid = params && params.requestId;
+    if (rid !== undefined) cancelled.add(rid);
     const child = inflight.get(rid);
     if (child) { try { child.kill(); } catch { } inflight.delete(rid); }
   } else if (method === 'ping') {
@@ -704,6 +779,7 @@ rl.on('line', async (line) => {
     try {
       const isSendTool = /^wa(web)?_send_/.test(name || '');
       const res = isSendTool ? await withSendLock(() => dispatch(name, args, reqId)) : await dispatch(name, args, reqId);
+      if (cancelled.delete(reqId)) return; // cancelada por el cliente: no se responde
       if (res && res.unknown) {
         fail(msg, -32602, 'Herramienta desconocida: ' + name);
       } else {
@@ -715,7 +791,9 @@ rl.on('line', async (line) => {
         respond(msg, out);
       }
     } catch (e) {
-      respond(msg, { content: [{ type: 'text', text: 'Error interno: ' + e.message }], isError: true });
+      if (cancelled.delete(reqId)) return;
+      const text = 'Error interno: ' + e.message;
+      respond(msg, { content: [{ type: 'text', text }], structuredContent: { ok: false, output: text, code: 'WA_ERROR' }, isError: true });
     } finally { pending--; }
   } else if (method === 'resources/list') {
     respond(msg, { resources: listDocs() });

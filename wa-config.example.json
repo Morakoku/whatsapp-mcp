@@ -1,5 +1,6 @@
 {
   "allowlist": [],
+  "allowedRoots": [],
   "cooldownHoursPerContact": 6,
   "dailyLimitPerContact": 30,
   "minSendIntervalMs": 2000,
