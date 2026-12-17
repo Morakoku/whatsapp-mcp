@@ -15,8 +15,6 @@
 
 ![Demo de whatsapp-mcp](assets/demo.gif)
 
-> 🎬 Demo de 22 s (GIF; [▶ video completo en MP4](assets/demo.mp4)) - generada con [HyperFrames](https://hyperframes.heygen.com) desde `demo/index.html`. Guion y cómo regrabarla en [docs/DEMO.md](docs/DEMO.md).
-
 ## Motores y canales
 
 El **canal de distribución** es el servidor MCP estándar (stdio) del paquete npm: `mcp-server.js` + `lib.js` (Node.js 18+). Habla MCP normal, así que funciona igual en cualquier cliente (OpenCode, Claude Code/Desktop, Codex, Cursor…).
