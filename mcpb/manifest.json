@@ -1,0 +1,39 @@
+{
+  "manifest_version": "0.3",
+  "name": "whatsapp-mcp",
+  "display_name": "WhatsApp MCP",
+  "version": "0.1.0-beta",
+  "description": "Servidor MCP para WhatsApp en Windows: lee chats y envía mensajes (con confirmación, cooldown y bitácora) usando la app de escritorio o WhatsApp Web en segundo plano.",
+  "author": {
+    "name": "Veyra Soluciones"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/Morakoku/whatsapp-mcp",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Morakoku/whatsapp-mcp"
+  },
+  "keywords": [
+    "mcp",
+    "whatsapp",
+    "windows",
+    "automation",
+    "ui-automation",
+    "ai-agent"
+  ],
+  "server": {
+    "type": "node",
+    "entry_point": "mcp-server.js",
+    "mcp_config": {
+      "command": "node",
+      "args": [
+        "${__dirname}/mcp-server.js"
+      ]
+    }
+  },
+  "compatibility": {
+    "platforms": [
+      "win32"
+    ]
+  }
+}

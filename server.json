@@ -1,0 +1,20 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "name": "io.github.Morakoku/whatsapp-mcp",
+  "description": "Servidor MCP para WhatsApp en Windows: lee chats y envía mensajes por la app de escritorio o WhatsApp Web en segundo plano, con confirmación, cooldown y bitácora.",
+  "version": "0.1.0-beta",
+  "repository": {
+    "url": "https://github.com/Morakoku/whatsapp-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "whatsapp-mcp",
+      "version": "0.1.0-beta",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
