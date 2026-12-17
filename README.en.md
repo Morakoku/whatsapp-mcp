@@ -2,7 +2,23 @@
 
 **MCP assistant to control WhatsApp on Windows - no QR, no new sessions: it uses the account already linked on your PC.**
 
-> 🧪 Beta 0.01. Early version: feedback and contributors welcome.
+> 🧪 Beta 0.01 (`0.1.0-beta`). Early version: feedback and contributors welcome.
+
+## Engines
+
+The active engine is **Rust** (`rust/`); the JavaScript implementation at the root is kept as reference/legacy.
+
+```
+Channels
+  Desktop app (UI Automation, takes focus)  ── wa_*     ── wa.ps1
+  WhatsApp Web in Edge (CDP, background)    ── waweb_*  ── browse CLI
+
+Engines
+  Rust  rust/  = active engine  (main.rs → mcp.rs → dispatch.rs → runners.rs)
+  JS    root   = reference      (mcp-server.js → wa-toolkit.js)
+```
+
+Port details: [rust/README.md](rust/README.md).
 
 ## What it does
 
@@ -24,6 +40,7 @@ Exposes WhatsApp as MCP tools so any agent (OpenCode, Claude Code, ...) can read
 | `wa_read_chat` | `to`, `last` (1-50) | Read only |
 | `wa_send_text` | `to`, `text`, `dryRun`, `confirm`, `idempotencyKey` | Destructive (sends) |
 | `wa_send_file` | `to`, `path`, `caption`, `dryRun`, `confirm`, `idempotencyKey` | Destructive (sends) |
+| `wa_campaign_plan` | `clients[]`, `template`, `variants`, `cooldownDays`, `maxPerDay`, `minGapSeconds`, `maxGapSeconds`, `quietHours` | Plans campaigns (never sends) |
 | `waweb_open` | — | Opens/reuses the tab |
 | `waweb_list_chats` | — | Read only |
 | `waweb_read_chat` | `to`, `last` (1-50) | Read only |
@@ -34,23 +51,29 @@ Exposes WhatsApp as MCP tools so any agent (OpenCode, Claude Code, ...) can read
 ## Requirements
 
 - Windows 10/11 with the WhatsApp desktop app linked (app mode) and/or Edge connected to WhatsApp Web (browser mode).
-- Node.js 18+.
+- **Rust engine (active):** the prebuilt `rust\target\release\whatsapp-mcp.exe` or Rust 1.89+ to build it.
+- **JS engine (reference):** Node.js 18+.
 - PowerShell 5.1+ (bundled with Windows).
+- `browse` CLI for the browser channel (`waweb_*`).
 
 ## Quick start
 
-1. Clone the repo:
+**Rust engine (recommended):**
+
+1. Build it (or use the prebuilt binary):
    ```powershell
-   git clone https://github.com/Morakoku/whatsapp-mcp.git
-   cd whatsapp-mcp
+   cargo build --release --manifest-path rust/Cargo.toml
    ```
-2. Register the MCP server in your client (OpenCode example, `opencode.json`):
+2. Register it in your client (OpenCode example). **The `cwd` must be the repo root** (`wa.ps1`, `wa-config.json` and `audit/` live there):
    ```json
    "whatsapp-mcp": {
      "type": "local",
-     "command": ["node", "C:\\path\\to\\repo\\mcp-server.js"]
+     "command": ["C:\\path\\to\\repo\\rust\\target\\release\\whatsapp-mcp.exe"],
+     "cwd": "C:\\path\\to\\repo"
    }
    ```
+
+**JS engine (reference/legacy):** register `node mcp-server.js` exactly as before.
 
 ## Configuration
 

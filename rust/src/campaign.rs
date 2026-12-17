@@ -248,7 +248,7 @@ impl DateTime {
         if text.is_empty() {
             return None;
         }
-        let (date_part, time_part) = match text.find(|c: char| c == 'T' || c == ' ') {
+        let (date_part, time_part) = match text.find(['T', ' ']) {
             Some(i) => (&text[..i], Some(text[i + 1..].trim())),
             None => (text, None),
         };
@@ -313,13 +313,20 @@ fn split_offset(s: &str) -> (&str, Option<i64>) {
     if t.ends_with('Z') || t.ends_with('z') {
         return (&t[..t.len() - 1], Some(0));
     }
-    if let Some(pos) = t.rfind(|c| c == '+' || c == '-') {
+    if let Some(pos) = t.rfind(['+', '-']) {
         let sign = if t[pos..].starts_with('-') { -1 } else { 1 };
         let off = &t[pos + 1..];
-        let (h, m) = match off.split_once(':') {
-            Some((h, m)) => (h, m),
-            None if off.len() == 4 => (&off[..2], &off[2..]),
-            None => (off, "0"),
+        // Cortar por caracteres, no por bytes: "1é2" tiene 4 bytes pero 3 chars.
+        let (h, m): (String, String) = match off.split_once(':') {
+            Some((h, m)) => (h.to_string(), m.to_string()),
+            None => {
+                let cs: Vec<char> = off.chars().collect();
+                if cs.len() == 4 {
+                    (cs[..2].iter().collect(), cs[2..].iter().collect())
+                } else {
+                    (off.to_string(), "0".to_string())
+                }
+            }
         };
         match (h.parse::<i64>(), m.parse::<i64>()) {
             (Ok(h), Ok(m)) if h <= 23 && m <= 59 => (&t[..pos], Some(sign * (h * 60 + m))),
@@ -481,6 +488,7 @@ pub struct Client {
 }
 
 /// Entrada de `plan_campaign`.
+#[derive(Default)]
 pub struct PlanInput {
     pub clients: Vec<Client>,
     pub options: Options,
@@ -490,17 +498,6 @@ pub struct PlanInput {
     pub random: Option<Box<dyn Fn() -> f64>>,
 }
 
-impl Default for PlanInput {
-    fn default() -> Self {
-        PlanInput {
-            clients: Vec::new(),
-            options: Options::default(),
-            state: None,
-            now: None,
-            random: None,
-        }
-    }
-}
 
 // --- Salida ---
 
@@ -997,6 +994,7 @@ pub fn plan_campaign(input: &PlanInput) -> Plan {
 }
 
 #[cfg(test)]
+#[allow(clippy::needless_update)]
 mod tests {
     use super::*;
     use std::cell::Cell;
@@ -1231,7 +1229,7 @@ mod tests {
         for m in &plan.queue {
             let parts = DateTime::parse(&m.scheduled_at).unwrap().local_parts();
             let h = parts.hour as f64 + parts.minute as f64 / 60.0;
-            assert!(h >= 9.0 && h < 20.0, "fuera de la ventana 09:00-20:00: {}", m.scheduled_at);
+            assert!((9.0..20.0).contains(&h), "fuera de la ventana 09:00-20:00: {}", m.scheduled_at);
             assert_eq!(parts.day, 15);
         }
 

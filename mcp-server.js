@@ -542,7 +542,7 @@ async function dispatch(name, a = {}, reqId) {
     const e = requireStr(a, 'path', 'Debe ser una ruta absoluta existente.');
     if (e) return e;
     // Rechazar UNC/dispositivo ANTES de tocar el filesystem (evita autenticación SMB/NTLM).
-    if (/^\\\\/.test(a.path)) return invalid('Las rutas UNC o de dispositivo (\\\\servidor, \\\\?\\, \\\\.\\) no están permitidas.');
+    if (/^[\\\\/]{2}/.test(a.path)) return invalid('Las rutas UNC o de dispositivo (\\\\servidor, //servidor, \\\\?\\, \\\\.\\) no están permitidas.');
     const v = validFilePath(a.path);
     if (!v.ok) return invalid(v.error);
     const roots = Array.isArray(CONFIG.allowedRoots) ? CONFIG.allowedRoots : [];

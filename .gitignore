@@ -5,3 +5,6 @@ target/
 media/
 *.log
 .env
+*.tgz
+*.mcpb
+rust/target/

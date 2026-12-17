@@ -6,6 +6,7 @@
 
 - [ ] `npm run check`
 - [ ] `npm test`
+- [ ] `cargo test --manifest-path rust/Cargo.toml` (motor Rust)
 - [ ] Prueba en vivo (WhatsApp abierto / pestaña de WhatsApp Web): describe qué hiciste
 
 ## Checklist

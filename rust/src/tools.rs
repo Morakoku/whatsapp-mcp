@@ -53,7 +53,7 @@ pub fn tools() -> &'static [Value] {
 fn build_tools() -> Vec<Value> {
     let no_params = json!({ "type": "object", "properties": {}, "additionalProperties": false });
     let extra = send_extra();
-    let mut v = vec![
+    let v = vec![
         tool("wa_help", "Ayuda / tutorial", "Devuelve el saludo, las capacidades y el tutorial de uso de este servidor WhatsApp MCP.", no_params.clone(), true, false),
         tool("wa_status", "Estado del asistente", "Reporta el estado de la app de WhatsApp (ventana/proceso) y del navegador conectado. Útil para diagnosticar antes de operar.", no_params.clone(), true, false),
         tool("wa_open_app", "Abrir WhatsApp", "Abre la app de WhatsApp de escritorio si no está abierta. Úsala antes de cualquier otra herramienta si la app podría estar cerrada.", no_params.clone(), false, false),
