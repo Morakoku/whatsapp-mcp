@@ -7,28 +7,45 @@
     wa.ps1 status
     wa.ps1 open     -To "@contacto"
     wa.ps1 read     -To "@contacto" [-Last 12] [-Scroll 3]
-    wa.ps1 send     -To "@contacto" -Text "Hola" [-DryRun]
+    wa.ps1 history  -To "@contacto" [-Scroll 5] [-Limit 40]
+    wa.ps1 send     -To "@contacto" -Text "Hola" [-Slow] [-DryRun]
     wa.ps1 file     -To "@contacto" -Path "C:\ruta\doc.pdf" [-Caption "Adjunto documento"] [-DryRun]
     wa.ps1 searchchat -To "@contacto" -Text "factura"
     wa.ps1 markread -To "@contacto"
     wa.ps1 groupinfo -To "@grupo"
-    wa.ps1 reply    -To "@contacto" -Text "respuesta" [-DryRun]
+    wa.ps1 contactinfo [-To "@contacto"]
+    wa.ps1 reply    -To "@contacto" -Text "respuesta" [-Slow] [-DryRun]
     wa.ps1 forward  -To "@origen" -Target "@destino"
     wa.ps1 delete   -To "@contacto" -ConfirmDelete
     wa.ps1 downloadmedia -To "@contacto"
+    wa.ps1 archive  [-To "@contacto"] [-Unarchive]
+    wa.ps1 pin      [-To "@contacto"]
+    wa.ps1 unpin    [-To "@contacto"]
+    wa.ps1 mute     [-To "@contacto"]
+    wa.ps1 labels   [-To "@contacto"]
+    wa.ps1 readreceipts [-To "@contacto"]
+    wa.ps1 blockcontact [-To "@contacto"] -ConfirmBlock
+    wa.ps1 selectchat -To "@contacto"
+    wa.ps1 typing   [-To "@contacto"] -Text "texto"
   Notas:
     - DryRun del composer (send/reply): escribe el texto en la caja, verifica que quedó y lo borra sin enviar.
     - file -DryRun: prepara el adjunto (y el caption) y lo descarta con Esc sin enviar.
     - -WindowName elige otra ventana de WhatsApp (multicuenta) por coincidencia en el título.
     - -Archived (chats): abre la bandeja de archivados, la lee y vuelve.
     - -Scroll N (read): sube N páginas la conversación antes de leer (historial).
+    - history: sube -Scroll N páginas (3 por defecto) con ScrollPattern y lista hasta -Limit mensajes visibles.
+    - contactinfo/archive/pin/unpin/mute/labels/readreceipts/blockcontact/typing: si se indica -To abren ese chat; si no, actúan sobre el chat abierto.
+    - archive -Unarchive: desarchiva en vez de archivar. blockcontact exige -ConfirmBlock (acción difícil de deshacer).
+    - readreceipts: además de lo de read, interpreta el recibo del último mensaje (✓ enviado, ✓✓ entregado, ✓✓ azul leído).
+    - selectchat: selecciona la fila del chat en la lista por UIA, sin abrirlo (para operaciones por lotes).
+    - -Slow (send/reply) y typing: escriben carácter a carácter por SendKeys para que WhatsApp muestre "escribiendo..."; typing no envía (deja el texto en la caja).
     - Rate limit local: mínimo 1,5 s entre acciones UI (timestamp en archivo temporal).
     - Auto-recuperación: si algo falla a mitad de una acción, se re-localiza la ventana y se reintenta una vez.
   Controla la sesión YA vinculada de este PC, sin QR.
 #>
 param(
   [Parameter(Position = 0)]
-  [ValidateSet('chats', 'open', 'openapp', 'read', 'dump', 'search', 'status', 'send', 'file', 'searchchat', 'markread', 'groupinfo', 'reply', 'forward', 'delete', 'downloadmedia')]
+  [ValidateSet('chats', 'open', 'openapp', 'read', 'dump', 'search', 'status', 'send', 'file', 'searchchat', 'markread', 'groupinfo', 'reply', 'forward', 'delete', 'downloadmedia', 'contactinfo', 'archive', 'pin', 'unpin', 'mute', 'labels', 'readreceipts', 'blockcontact', 'history', 'selectchat', 'typing')]
   [string]$Command = 'chats',
   [string]$To,
   [string]$Text,
@@ -39,6 +56,9 @@ param(
   [switch]$DryRun,
   [switch]$Archived,
   [switch]$ConfirmDelete,
+  [switch]$ConfirmBlock,
+  [switch]$Unarchive,
+  [switch]$Slow,
   [int]$Last = 12,
   [int]$Limit = 40,
   [int]$Offset = 0,
@@ -651,6 +671,13 @@ function Open-Chat($win, $contact) {
   throw $lastErr
 }
 
+# Abre el chat de -To si se indicó; si no, exige que ya haya uno abierto.
+function Ensure-ChatOpen($win, $contact) {
+  if ($contact) { Open-Chat $win $contact; return }
+  $edit = Get-MessageEdit $win
+  if (-not $edit) { throw 'No hay un chat abierto. Indica -To "@contacto".' }
+}
+
 # ------------------- Desplazar el historial -------------------
 
 function Scroll-ChatUp($win, [int]$Pages) {
@@ -800,6 +827,126 @@ function Open-LastMessageMenu($win) {
   throw 'No se pudo abrir el menú del último mensaje.'
 }
 
+# ------------------- Acciones sobre el chat abierto -------------------
+
+function Get-ChatMenuButton($win) {
+  return (Find-HeaderButton $win @('Menu', 'Menú', 'More options', 'Más opciones'))
+}
+
+# Abre el menú (⋮) del header y ejecuta la opción pedida; si no está, comprueba la opuesta.
+# Devuelve 'changed' o 'unchanged' (ya estaba en ese estado).
+function Invoke-ChatMenuToggle($win, [string]$what, $onLabels, $offLabels, [bool]$wantOn) {
+  $menuBtn = Get-ChatMenuButton $win
+  if (-not $menuBtn) { throw 'No se encontró el menú (⋮) del header del chat.' }
+  Click-Element $menuBtn | Out-Null
+  $wanted = @()
+  if ($wantOn) { $wanted = @($onLabels) } else { $wanted = @($offLabels) }
+  $item = Wait-Until -TimeoutMs 2500 {
+    foreach ($l in $wanted) { $i = Find-By $win $l $CT::MenuItem; if ($i) { return $i } }
+    return $null
+  }
+  if (-not $item) {
+    $opposite = @()
+    if ($wantOn) { $opposite = @($offLabels) } else { $opposite = @($onLabels) }
+    $opp = $null
+    foreach ($l in $opposite) { $opp = Find-By $win $l $CT::MenuItem; if ($opp) { break } }
+    try { Send-Keys '{ESC}' } catch { }
+    Start-Sleep -Milliseconds 250
+    if ($opp) { return 'unchanged' }
+    throw "El menú del chat no ofrece la opción de $what."
+  }
+  Click-Element $item | Out-Null
+  Start-Sleep -Milliseconds 700
+  return 'changed'
+}
+
+function Find-PanelCloseButton($win) {
+  try {
+    $btns = Find-All-By $win $CT::Button
+    foreach ($b in $btns) {
+      try {
+        $bn = $b.Current.Name
+        $br = $b.Current.BoundingRectangle
+        if ($br.Width -le 0 -or $br.X -lt 350) { continue }
+        if ($bn -eq 'Close' -or $bn -eq 'Cerrar') { return $b }
+      } catch { }
+    }
+  } catch { }
+  return $null
+}
+
+# Contenedor del panel lateral de info: el primer ancestro del botón Close que parece un panel.
+function Get-InfoPanel($win) {
+  $close = Find-PanelCloseButton $win
+  if (-not $close) { return $null }
+  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+  $el = $close
+  for ($i = 0; $i -lt 8; $i++) {
+    try {
+      $parent = $walker.GetParent($el)
+      if (-not $parent) { break }
+      $r = $parent.Current.BoundingRectangle
+      if ($r.Width -ge 250 -and $r.Height -ge 300 -and $r.X -ge 250) { return $parent }
+      $el = $parent
+    } catch { break }
+  }
+  return $null
+}
+
+# Cierra el panel lateral de info (botón Close/Cerrar del panel o Esc).
+function Close-InfoPanel($win) {
+  $b = Find-PanelCloseButton $win
+  if ($b) {
+    try { Click-Element $b | Out-Null; return } catch { }
+  }
+  Send-Keys '{ESC}'
+}
+
+# Filas legibles de un panel (info del contacto/grupo, etiquetas...).
+function Get-PanelRows($root) {
+  $list = @()
+  foreach ($t in @($CT::ListItem, $CT::DataItem, $CT::Text, $CT::Heading)) {
+    $els = Find-All-By $root $t
+    foreach ($e in $els) {
+      try {
+        $r = $e.Current.BoundingRectangle
+        $n = $e.Current.Name
+        if (-not $n -or $r.Width -le 0) { continue }
+        $n = ($n -replace '\s+', ' ').Trim()
+        if ($n.Length -gt 300) { continue }
+        $list += [pscustomobject]@{ Name = $n; Y = [int]$r.Y; X = [int]$r.X; El = $e }
+      } catch { }
+    }
+  }
+  return @($list | Sort-Object Y)
+}
+
+# Escribe el texto carácter a carácter (lento) para que WhatsApp muestre "escribiendo...".
+function Type-TextSlow($el, [string]$value) {
+  Invoke-RateLimit
+  $el.SetFocus()
+  Start-Sleep -Milliseconds 200
+  [System.Windows.Forms.SendKeys]::SendWait('^a')
+  [System.Windows.Forms.SendKeys]::SendWait('{DEL}')
+  $clean = $value -replace '[\r\n\t\b]', ' '
+  $rand = New-Object System.Random
+  $failed = $false
+  foreach ($ch in $clean.ToCharArray()) {
+    $s = [string]$ch
+    if ('+^%~()[]{}'.IndexOf($s) -ge 0) { $s = '{' + $s + '}' }
+    try {
+      [System.Windows.Forms.SendKeys]::SendWait($s)
+      Start-Sleep -Milliseconds ($rand.Next(55, 130))
+    } catch { $failed = $true; break }
+  }
+  Start-Sleep -Milliseconds 300
+  # Si SendKeys no supo escribir algún carácter (emoji, símbolos raros), se completa por ValuePattern.
+  if ($failed) {
+    Write-Warning 'Algún carácter no se pudo escribir por SendKeys; se completa el texto por ValuePattern.'
+    Set-ElementText $el $value | Out-Null
+  }
+}
+
 # ------------------- Comandos -------------------
 $script:WaWin = Ensure-WaWindow
 Activate-Wa $script:WaWin
@@ -899,7 +1046,13 @@ switch ($Command) {
       if (-not $edit) { throw 'No se encontró la caja de mensaje.' }
       $edit.SetFocus()
       Start-Sleep -Milliseconds 250
-      $how = Set-ElementText $edit $Text
+      if ($Slow) {
+        Type-TextSlow $edit $Text
+        $how = 'lento (carácter a carácter)'
+        Start-Sleep -Milliseconds 1200
+      } else {
+        $how = Set-ElementText $edit $Text
+      }
       $vpRead = ''
       try { $vpRead = $edit.GetCurrentPropertyValue([System.Windows.Automation.ValuePattern]::ValueProperty) } catch { $vpRead = '(no legible)' }
       Write-Output "texto en caja ($how): $vpRead"
@@ -1106,7 +1259,12 @@ switch ($Command) {
       if (-not $edit) { throw 'No se encontró la caja de mensaje tras pulsar Responder.' }
       $edit.SetFocus()
       Start-Sleep -Milliseconds 250
-      Set-ElementText $edit $Text | Out-Null
+      if ($Slow) {
+        Type-TextSlow $edit $Text
+        Start-Sleep -Milliseconds 1200
+      } else {
+        Set-ElementText $edit $Text | Out-Null
+      }
     }
     if ($DryRun) {
       Send-Keys '{ESC}'
@@ -1247,5 +1405,333 @@ switch ($Command) {
       }
       if (-not $done) { throw 'No se encontró un adjunto descargable en los últimos mensajes.' }
     }
+  }
+  'contactinfo' {
+    Invoke-WithRecovery 'info del contacto' {
+      $w = $script:WaWin
+      Ensure-ChatOpen $w $To
+      $hdr = Get-HeaderMainElement $w
+      if (-not $hdr) { throw 'No se encontró el encabezado del chat para abrir la ficha.' }
+      Click-Element $hdr | Out-Null
+      $opened = Wait-Until -TimeoutMs 8000 {
+        if (Find-PanelCloseButton $w) { return $true }
+        if (Find-Prefix $w @('Contact info', 'Info. del contacto', 'Información del contacto', 'Group info', 'Info. del grupo') $null) { return $true }
+        return $false
+      }
+      if (-not $opened) { throw 'No se abrió la ficha del contacto.' }
+      Start-Sleep -Milliseconds 600
+      $panel = Get-InfoPanel $w
+      $rows = @()
+      if ($panel) { $rows = @(Get-PanelRows $panel) } else { $rows = @(Get-PanelRows $w) }
+      $skipRx = '(?i)^(Close|Cerrar|Back|Atrás|Search|Buscar|Menu|Menú|More options|Más opciones|Media|Archivos|Links|Enlaces|Starred|Destacados|Notifications|Notificaciones|Mute|Silenciar|Block|Bloquear|Report|Denunciar|Delete chat|Eliminar chat|Export chat|Exportar chat|Clear chat|Vaciar chat|Encryption|Cifrado|Disappearing messages|Mensajes temporales|Add to list|Añadir a la lista|Add to group|Añadir al grupo|View all|Ver todo|Create group with|Crear grupo con|Add participant|Añadir participante)$'
+      $seen = @{}
+      $name = ''
+      $phone = ''
+      $about = ''
+      foreach ($it in $rows) {
+        $n = $it.Name
+        if ($n -match $skipRx) { continue }
+        if ($seen.ContainsKey($n)) { continue }
+        $seen[$n] = 1
+        if (-not $phone -and $n -match '^\+?[\d][\d\s\-().]{5,}$') { $phone = $n; continue }
+        if (-not $name) { $name = $n; continue }
+        if (-not $about) { $about = $n }
+      }
+      if ($name) { Write-Output "nombre: $name" }
+      if ($phone) { Write-Output "teléfono: $phone" }
+      if ($about) { Write-Output "info: $about" }
+      if (-not $name -and -not $phone -and -not $about) { Write-Output '(ficha sin datos legibles; prueba wa.ps1 dump)' }
+      Close-InfoPanel $w
+    }
+  }
+  'archive' {
+    Invoke-WithRecovery 'archivar chat' {
+      $w = $script:WaWin
+      Ensure-ChatOpen $w $To
+      $r = Invoke-ChatMenuToggle $w 'archivar' @('Archive chat', 'Archivar chat', 'Archive', 'Archivar') @('Unarchive chat', 'Desarchivar chat', 'Unarchive', 'Desarchivar') (-not $Unarchive)
+      $who = $To
+      if (-not $who) { $who = '(chat abierto)' }
+      if ($r -eq 'unchanged') {
+        if ($Unarchive) { Write-Output "Sin cambios: el chat ya estaba desarchivado ($who)." }
+        else { Write-Output "Sin cambios: el chat ya estaba archivado ($who)." }
+      } else {
+        if ($Unarchive) { Write-Output "Chat desarchivado: $who" } else { Write-Output "Chat archivado: $who" }
+      }
+    }
+  }
+  'pin' {
+    Invoke-WithRecovery 'fijar chat' {
+      Ensure-ChatOpen $script:WaWin $To
+      $r = Invoke-ChatMenuToggle $script:WaWin 'fijar' @('Pin chat', 'Fijar chat', 'Pin', 'Fijar') @('Unpin chat', 'Desfijar chat', 'Unpin', 'Desfijar') $true
+      if ($r -eq 'unchanged') { Write-Output 'Sin cambios: el chat ya estaba fijado.' } else { Write-Output 'Chat fijado.' }
+    }
+  }
+  'unpin' {
+    Invoke-WithRecovery 'desfijar chat' {
+      Ensure-ChatOpen $script:WaWin $To
+      $r = Invoke-ChatMenuToggle $script:WaWin 'desfijar' @('Pin chat', 'Fijar chat', 'Pin', 'Fijar') @('Unpin chat', 'Desfijar chat', 'Unpin', 'Desfijar') $false
+      if ($r -eq 'unchanged') { Write-Output 'Sin cambios: el chat ya estaba sin fijar.' } else { Write-Output 'Chat desfijado.' }
+    }
+  }
+  'mute' {
+    Invoke-WithRecovery 'silenciar chat' {
+      $w = $script:WaWin
+      Ensure-ChatOpen $w $To
+      $menuBtn = Get-ChatMenuButton $w
+      if (-not $menuBtn) { throw 'No se encontró el menú (⋮) del header del chat.' }
+      Click-Element $menuBtn | Out-Null
+      $item = Wait-Until -TimeoutMs 2500 {
+        foreach ($l in @('Mute notifications', 'Mute', 'Silenciar notificaciones', 'Silenciar')) {
+          $i = Find-By $w $l $CT::MenuItem
+          if ($i) { return $i }
+        }
+        return $null
+      }
+      if (-not $item) {
+        $un = $null
+        foreach ($l in @('Unmute notifications', 'Unmute', 'Reactivar notificaciones', 'Reactivar')) { $un = Find-By $w $l $CT::MenuItem; if ($un) { break } }
+        try { Send-Keys '{ESC}' } catch { }
+        if ($un) { Write-Output 'Sin cambios: el chat ya estaba silenciado.'; return }
+        throw 'El menú del chat no ofrece la opción de silenciar.'
+      }
+      Click-Element $item | Out-Null
+      Start-Sleep -Milliseconds 800
+      # Duración, si el diálogo la ofrece (preferencia: siempre)
+      foreach ($lbl in @('Always', 'Siempre', '1 week', '1 semana', '8 hours', '8 horas')) {
+        $opt = Find-By $w $lbl $CT::RadioButton
+        if (-not $opt) { $opt = Find-By $w $lbl $CT::MenuItem }
+        if ($opt) { try { Click-Element $opt | Out-Null; Start-Sleep -Milliseconds 250 } catch { }; break }
+      }
+      # Confirmar si hay botón de silenciar en el diálogo
+      foreach ($lbl in @('Mute', 'Silenciar')) {
+        $btn = Find-By $w $lbl $CT::Button
+        if ($btn) { Click-Element $btn | Out-Null; break }
+      }
+      Start-Sleep -Milliseconds 500
+      Write-Output 'Chat silenciado.'
+    }
+  }
+  'labels' {
+    Invoke-WithRecovery 'leer etiquetas' {
+      $w = $script:WaWin
+      Ensure-ChatOpen $w $To
+      $menuBtn = Get-ChatMenuButton $w
+      if (-not $menuBtn) { throw 'No se encontró el menú (⋮) del header del chat.' }
+      Click-Element $menuBtn | Out-Null
+      $labelItem = Wait-Until -TimeoutMs 2500 {
+        $items = Find-All-By $w $CT::MenuItem
+        foreach ($i in $items) {
+          try { if ($i.Current.Name -match '(?i)(label|etiqueta)') { return $i } } catch { }
+        }
+        return $null
+      }
+      if (-not $labelItem) {
+        Send-Keys '{ESC}'
+        Write-Output '(sin etiquetas: el menú del chat no ofrece etiquetas; suelen existir solo en WhatsApp Business)'
+        return
+      }
+      Click-Element $labelItem | Out-Null
+      Start-Sleep -Milliseconds 800
+      # Leer etiquetas marcadas sin cambiar nada (solo se consulta el estado)
+      $marked = @()
+      foreach ($t in @($CT::CheckBox, $CT::ListItem, $CT::MenuItem)) {
+        $els = Find-All-By $w $t
+        foreach ($e in $els) {
+          try {
+            $n = $e.Current.Name
+            $r = $e.Current.BoundingRectangle
+            if (-not $n -or $r.Width -le 0 -or $r.X -lt 350) { continue }
+            $on = $false
+            $tp = $null
+            if ($e.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp)) {
+              if ($tp.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) { $on = $true }
+            } else {
+              $sp = $null
+              if ($e.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) { if ($sp.Current.IsSelected) { $on = $true } }
+            }
+            if ($on) { $marked += $n }
+          } catch { }
+        }
+      }
+      Send-Keys '{ESC}'
+      Start-Sleep -Milliseconds 300
+      Send-Keys '{ESC}'
+      $marked = @($marked | Select-Object -Unique)
+      if ($marked.Count -eq 0) { Write-Output '(sin etiquetas marcadas en este chat)' }
+      else { $marked | ForEach-Object { Write-Output "etiqueta: $_" } }
+    }
+  }
+  'readreceipts' {
+    Invoke-WithRecovery 'leer recibos' {
+      $w = $script:WaWin
+      Ensure-ChatOpen $w $To
+      Start-Sleep -Milliseconds 600
+      $groups = @(Get-MessageGroups $w)
+      if ($groups.Count -eq 0) { Write-Output '(sin mensajes visibles)'; return }
+      $lastMsg = $null
+      for ($i = $groups.Count - 1; $i -ge 0; $i--) {
+        if ($groups[$i].Name -notmatch $script:StatusRx) { $lastMsg = $groups[$i]; break }
+      }
+      if (-not $lastMsg) { Write-Output '(no se encontró un mensaje del que leer el recibo)'; return }
+      $raw = @()
+      foreach ($g in $groups) {
+        if ($g.Y -lt ($lastMsg.Y - 30)) { continue }
+        if ($g.Name -match $script:StatusRx) { $raw += $g.Name }
+      }
+      # Buscar también marcas de verificación dentro del último mensaje
+      try {
+        $desc = $lastMsg.El.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+        foreach ($d in $desc) {
+          try {
+            $dn = $d.Current.Name
+            if ($dn -and $dn -match '[✓✔]') { $raw += $dn }
+          } catch { }
+        }
+      } catch { }
+      $raw = @($raw | Select-Object -Unique)
+      Write-Output "último mensaje: $($lastMsg.Name)"
+      if ($raw.Count -eq 0) {
+        Write-Output 'recibo: (no visible: puede ser un mensaje recibido o aún no enviado)'
+        return
+      }
+      Write-Output "recibo: $($raw -join ' / ')"
+      $state = $raw[0]
+      if ($state -match '(?i)^(sent|enviado)$') { Write-Output 'estado: ✓ enviado (un check)' }
+      elseif ($state -match '(?i)^(delivered|entregado)$') { Write-Output 'estado: ✓✓ entregado (doble check gris)' }
+      elseif ($state -match '(?i)^(read|seen|leído)$') { Write-Output 'estado: ✓✓ azul (leído)' }
+      else { Write-Output "estado: $state" }
+    }
+  }
+  'blockcontact' {
+    if (-not $ConfirmBlock) { throw 'Bloquear un contacto requiere -ConfirmBlock (confirmación explícita).' }
+    Invoke-WithRecovery 'bloquear contacto' {
+      $w = $script:WaWin
+      Ensure-ChatOpen $w $To
+      $menuBtn = Get-ChatMenuButton $w
+      if (-not $menuBtn) { throw 'No se encontró el menú (⋮) del header del chat.' }
+      Click-Element $menuBtn | Out-Null
+      $item = Wait-Until -TimeoutMs 2500 {
+        foreach ($l in @('Block', 'Bloquear')) { $i = Find-By $w $l $CT::MenuItem; if ($i) { return $i } }
+        return $null
+      }
+      if (-not $item) {
+        $opp = $null
+        foreach ($l in @('Unblock', 'Desbloquear')) { $opp = Find-By $w $l $CT::MenuItem; if ($opp) { break } }
+        try { Send-Keys '{ESC}' } catch { }
+        if ($opp) { Write-Output 'Sin cambios: el contacto ya estaba bloqueado.'; return }
+        throw 'El menú del chat no ofrece la opción de bloquear.'
+      }
+      Click-Element $item | Out-Null
+      Start-Sleep -Milliseconds 600
+      $confirm = Wait-Until -TimeoutMs 4000 {
+        $b = Find-By $w 'Block' $CT::Button
+        if (-not $b) { $b = Find-By $w 'Bloquear' $CT::Button }
+        if (-not $b) { $b = Find-Prefix $w @('Block', 'Bloquear') $CT::Button }
+        return $b
+      }
+      $who = $To
+      if (-not $who) { $who = '(chat abierto)' }
+      if ($confirm) {
+        Click-Element $confirm | Out-Null
+        Start-Sleep -Milliseconds 700
+        Write-Output "Contacto bloqueado: $who"
+      } else {
+        Write-Output "Se pulsó 'Bloquear' pero no apareció el diálogo de confirmación; revisa el estado en WhatsApp."
+      }
+    }
+  }
+  'history' {
+    Invoke-WithRecovery 'leer historial' {
+      $w = $script:WaWin
+      Open-Chat $w $To
+      $pages = $Scroll
+      if ($pages -le 0) { $pages = 3 }
+      Scroll-ChatUp $w $pages | Out-Null
+      Start-Sleep -Milliseconds 900
+      $ordered = @(Get-ReadableMessages $w)
+      if ($ordered.Count -eq 0) {
+        Write-Output '(sin mensajes visibles legibles; prueba más páginas con -Scroll)'
+      } else {
+        $max = $Limit
+        if ($max -le 0) { $max = 100 }
+        $ordered | Select-Object -First $max | ForEach-Object {
+          $line = $_.Name
+          if ($_.Status) { $line = "$line  [recibo: $($_.Status)]" }
+          Write-Output $line
+        }
+      }
+    }
+  }
+  'selectchat' {
+    Invoke-WithRecovery 'seleccionar chat' {
+      if (-not $To) { throw 'Falta -To (nombre del chat a seleccionar).' }
+      $w = $script:WaWin
+      # Lista de chats: el List más a la izquierda de la ventana
+      $list = Wait-Until -TimeoutMs 3000 {
+        $lists = Find-All-By $w $CT::List
+        $best = $null
+        $bestX = 99999
+        foreach ($l in $lists) {
+          try {
+            $r = $l.Current.BoundingRectangle
+            if ($r.Width -le 0) { continue }
+            if ([int]$r.X -lt $bestX) { $best = $l; $bestX = [int]$r.X }
+          } catch { }
+        }
+        return $best
+      }
+      $findRow = {
+        $scope = $list
+        if (-not $scope) { $scope = $w }
+        foreach ($t in @($CT::DataItem, $CT::ListItem)) {
+          $rows = Find-All-By $scope $t
+          foreach ($r in $rows) {
+            try {
+              $rr = $r.Current.BoundingRectangle
+              if ($rr.Width -le 0) { continue }
+              if (-not $list -and $rr.X -gt 450) { continue }
+              if (Test-NameMatch $r.Current.Name $To) { return $r }
+            } catch { }
+          }
+        }
+        return $null
+      }
+      $row = Wait-Until -TimeoutMs 4000 $findRow
+      if (-not $row) {
+        $search = Get-SearchEdit $w
+        if ($search) {
+          $search.SetFocus()
+          Start-Sleep -Milliseconds 250
+          Set-ElementText $search $To | Out-Null
+          $row = Wait-Until -TimeoutMs 5000 $findRow
+          Set-ElementText $search '' | Out-Null
+          Start-Sleep -Milliseconds 400
+        }
+      }
+      if (-not $row) { throw "No se encontró el chat '$To' en la lista." }
+      $name = ''
+      try { $name = $row.Current.Name } catch { }
+      $sel = $null
+      if ($row.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sel)) {
+        $sel.Select()
+        Write-Output "Chat seleccionado (sin abrir): $name"
+      } else {
+        $row.SetFocus()
+        Write-Output "Chat enfocado (sin abrir; la lista no soporta selección UIA): $name"
+      }
+    }
+  }
+  'typing' {
+    if (-not $Text) { throw 'Falta -Text.' }
+    Invoke-WithRecovery 'escribir despacio' {
+      $w = $script:WaWin
+      Ensure-ChatOpen $w $To
+      $edit = Wait-Until -TimeoutMs 8000 { Get-MessageEdit $w }
+      if (-not $edit) { throw 'No se encontró la caja de mensaje.' }
+      Type-TextSlow $edit $Text
+    }
+    $who = $To
+    if (-not $who) { $who = 'el chat abierto' }
+    Write-Output "Texto escrito lentamente (sin enviar) en $who."
   }
 }
