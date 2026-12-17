@@ -10,3 +10,7 @@ pub mod i18n;
 pub mod campaign;
 pub mod tools;
 pub mod mcp;
+pub mod config;
+pub mod state;
+pub mod runners;
+pub mod dispatch;

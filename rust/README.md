@@ -10,8 +10,10 @@ Port a Rust de la lógica de `whatsapp-mcp`. Mientras el port avanza, la versió
 | `humanizer.js` | `src/humanizer.rs` | ✅ portado + pruebas |
 | `i18n.js` | `src/i18n.rs` | ✅ portado + pruebas |
 | `campaign.js` | `src/campaign.rs` | ✅ portado + pruebas |
-| `mcp-server.js` (JSON-RPC, tools, resources, prompts) | `src/main.rs` / `src/mcp.rs` | ⏳ pendiente |
-| `wa.ps1` (UI Automation) | integración con PowerShell | ⏳ pendiente |
+| `mcp-server.js` (JSON-RPC, tools, resources, prompts) | `src/mcp.rs` + `src/tools.rs` + `src/dispatch.rs` | ✅ portado (probado en vivo: initialize, tools, resources, prompts, wa_list_chats real) |
+| Config/estado/reglas de envío | `src/config.rs`, `src/state.rs`, `src/dispatch.rs` | ✅ portado |
+| Ejecutores (PowerShell / CLI browse) | `src/runners.rs` | ✅ portado con timeout y cancelación |
+| `wa.ps1` (UI Automation) | integración con PowerShell | ✅ se invoca desde Rust (`wa_ps1_path` en el directorio de trabajo) |
 
 ### Notas del port de campañas
 
