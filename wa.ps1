@@ -1,24 +1,28 @@
 <#
-  wa.ps1 - Asistente propio para controlar WhatsApp Web (Edge) en Windows por UI Automation.
+  wa.ps1 - Asistente propio para controlar WhatsApp (app de escritorio / WebView2) en Windows por UI Automation.
   Uso:
     wa.ps1 openapp
-    wa.ps1 chats
-    wa.ps1 open  -To "@Dayanna1011"
-    wa.ps1 read  -To "@Dayanna1011" -Last 12
-    wa.ps1 send  -To "@Dayanna1011" -Text "Hola"
-    wa.ps1 file  -To "@Dayanna1011" -Path "C:\ruta\doc.pdf" -Caption "Adjunto documento"
-  Controla la sesión YA vinculada de este PC (WhatsApp Web en Edge), sin QR.
+    wa.ps1 chats [-Limit 40] [-Offset 0]
+    wa.ps1 search -To "texto"
+    wa.ps1 status
+    wa.ps1 open  -To "@contacto"
+    wa.ps1 read  -To "@contacto" -Last 12
+    wa.ps1 send  -To "@contacto" -Text "Hola" [-DryRun]
+    wa.ps1 file  -To "@contacto" -Path "C:\ruta\doc.pdf" -Caption "Adjunto documento" [-DryRun]
+  Controla la sesión YA vinculada de este PC, sin QR.
 #>
 param(
   [Parameter(Position = 0)]
-  [ValidateSet('chats', 'open', 'openapp', 'read', 'dump', 'send', 'file')]
+  [ValidateSet('chats', 'open', 'openapp', 'read', 'dump', 'search', 'status', 'send', 'file')]
   [string]$Command = 'chats',
   [string]$To,
   [string]$Text,
   [string]$Path,
   [string]$Caption = '',
   [switch]$DryRun,
-  [int]$Last = 12
+  [int]$Last = 12,
+  [int]$Limit = 40,
+  [int]$Offset = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -173,6 +177,34 @@ function Get-SearchEdit($win) {
   return $null
 }
 
+function Wait-Until([scriptblock]$Condition, [int]$TimeoutMs = 15000, [int]$IntervalMs = 250) {
+  $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
+  while ((Get-Date) -lt $deadline) {
+    try { $v = & $Condition; if ($v) { return $v } } catch { }
+    Start-Sleep -Milliseconds $IntervalMs
+  }
+  return $null
+}
+
+function Get-ChatRows($win) {
+  $rows = Find-All-By $win $CT::DataItem
+  $seen = @{}
+  $out = @()
+  foreach ($row in $rows) {
+    $n = $row.Current.Name
+    if (-not $n) { continue }
+    $n = $n -replace '^(Ver estado|View status)\s+', ''
+    $n = $n -replace '^\d+\s+(mensajes? no leídos?|mensajes? sin leer|unread messages?)\s+', ''
+    $n = $n -replace '\s+\d{1,2}:\d{2}\s*([ap]\.?\s?m\.?)?$', ''
+    $n = ($n -replace '\s+', ' ').Trim()
+    if (-not $n -or $n -match '^(Pinned chat|Se fijó el chat\.)$') { continue }
+    if ($seen.ContainsKey($n)) { continue }
+    $seen[$n] = 1
+    $out += $n
+  }
+  return $out
+}
+
 function Get-MessageEdit($win) {
   return Find-Prefix $win @('Type a message', 'Escribir un mensaje') $CT::Edit
 }
@@ -214,24 +246,29 @@ switch ($Command) {
     Write-Output 'WhatsApp abierto.'
   }
   'chats' {
-    $rows = Find-All-By $win $CT::DataItem
-    $seen = @{}
-    $count = 0
-    foreach ($row in $rows) {
-      $n = $row.Current.Name
-      if (-not $n) { continue }
-      # Normaliza: quita "Ver estado"/"View status" y el contador de no leídos
-      $n = $n -replace '^(Ver estado|View status)\s+', ''
-      $n = $n -replace '^\d+\s+(mensajes? no leídos?|mensajes? sin leer|unread messages?)\s+', ''
-      # Quita la hora final (p.ej. "4:15 p.m.")
-      $n = $n -replace '\s+\d{1,2}:\d{2}\s*([ap]\.?\s?m\.?)?$', ''
-      if (-not $n -or $n -match '^(Pinned chat|Se fijó el chat\.)$') { continue }
-      if ($seen.ContainsKey($n)) { continue }
-      $seen[$n] = 1
-      Write-Output $n
-      $count++
-      if ($count -ge 40) { break }
-    }
+    $names = Get-ChatRows $win
+    $names | Select-Object -Skip $Offset -First $Limit | ForEach-Object { Write-Output $_ }
+  }
+  'search' {
+    if (-not $To) { throw 'Falta -To (texto a buscar).' }
+    $search = Get-SearchEdit $win
+    if (-not $search) { throw 'No se encontró el buscador de chats.' }
+    $search.SetFocus()
+    Start-Sleep -Milliseconds 300
+    Set-ElementText $search $To | Out-Null
+    Start-Sleep -Milliseconds 1800
+    Get-ChatRows $win | ForEach-Object { Write-Output $_ }
+    Set-ElementText $search '' | Out-Null
+  }
+  'status' {
+    $p = Get-Process -Id $win.Current.ProcessId -ErrorAction SilentlyContinue
+    [pscustomobject]@{
+      ok     = $true
+      window = $win.Current.Name
+      process = $p.ProcessName
+      pid    = $win.Current.ProcessId
+      rect   = "$($win.Current.BoundingRectangle)"
+    } | ConvertTo-Json -Compress
   }
   'open' {
     Open-Chat $win $To
