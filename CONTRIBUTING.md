@@ -11,15 +11,22 @@
    - Evita incluir números de teléfono, mensajes privados o capturas con datos de clientes.
 2. **Sugerir una mejora** - abre un issue contando tu caso de uso; las ideas con contexto real tienen prioridad.
 3. **Enviar un pull request**:
-   - Mantén el estilo: Node CommonJS en `mcp-server.js`, PowerShell 5.1 en `wa.ps1`.
+   - Mantén el estilo: Node CommonJS en `mcp-server.js`, PowerShell 5.1 en `wa.ps1` y Rust estable en `rust/` (motor opcional de desarrollo).
    - No rompas la compatibilidad de las herramientas existentes (nombre, parámetros).
    - Actualiza `README.md` / `AUDIT-MCP-BEST-PRACTICES.md` si cambias la superficie MCP.
    - Verifica antes de enviar:
      ```powershell
      node --check mcp-server.js
      $t=$null; $e=$null; $null=[System.Management.Automation.Language.Parser]::ParseFile("wa.ps1",[ref]$t,[ref]$e); $e
+     cargo fmt --manifest-path rust/Cargo.toml -- --check
+     cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+     cargo test --locked --manifest-path rust/Cargo.toml
      ```
    - Prueba en un equipo real con WhatsApp abierto o pestaña de WhatsApp Web y describe en el PR qué probaste.
+
+## Debates e ideas (Discussions)
+
+GitHub Discussions se habilitará en este repo como espacio para preguntas, ideas y mostrar lo que construyes con whatsapp-mcp. Cuando esté activo aparecerá en la barra del repositorio. Mientras tanto, usa un issue normal (y si es una idea de contribución, mira [docs/IDEAS-CONTRIBUCION.md](docs/IDEAS-CONTRIBUCION.md)).
 
 ## Áreas abiertas
 

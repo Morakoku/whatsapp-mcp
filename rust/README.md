@@ -6,18 +6,39 @@ Port a Rust de la lógica de `whatsapp-mcp`. El motor Rust es el vigente (conect
 
 | Módulo JS | Equivalente Rust | Estado |
 |---|---|---|
-| `lib.js` | `src/util.rs` | ✅ portado + pruebas |
+| `lib.js` | `src/util.rs` | ✅ portado + pruebas (incluye property tests) |
 | `humanizer.js` | `src/humanizer.rs` | ✅ portado + pruebas |
 | `i18n.js` | `src/i18n.rs` | ✅ portado + pruebas |
-| `campaign.js` | `src/campaign.rs` | ✅ portado + pruebas |
-| `mcp-server.js` (JSON-RPC, tools, resources, prompts) | `src/mcp.rs` + `src/tools.rs` + `src/dispatch.rs` | ✅ portado (probado en vivo: initialize, tools, resources, prompts, wa_list_chats real) |
-| Config/estado/reglas de envío | `src/config.rs`, `src/state.rs`, `src/dispatch.rs` | ✅ portado |
-| Ejecutores (PowerShell / CLI browse) | `src/runners.rs` | ✅ portado con timeout y cancelación |
+| `campaign.js` | `src/campaign.rs` | ✅ portado + pruebas (incluye property tests de fechas) |
+| `mcp-server.js` (JSON-RPC, tools, resources, prompts) | `src/mcp.rs` + `src/tools.rs` + `src/dispatch.rs` | ✅ portado + lotes JSON-RPC, logging y progress |
+| Config/estado/reglas de envío | `src/config.rs`, `src/state.rs`, `src/dispatch.rs` | ✅ portado (+ `privacyMode`, `--no-send`, debounce de estado) |
+| Ejecutores (PowerShell / CLI browse) | `src/runners.rs` | ✅ portado con timeout, cancelación y aviso de timeout adaptativo |
+| Métricas de uso | `src/metrics.rs` | ✅ ring buffer en `audit/wa-metrics.json` + herramienta `wa_metrics` |
 | `wa.ps1` (UI Automation) | integración con PowerShell | ✅ se invoca desde Rust (`wa_ps1_path` en el directorio de trabajo) |
+
+## Extras del motor Rust (no están en el JS congelado)
+
+- **`wa_metrics`** (#49/#72): herramienta de solo lectura con contadores por herramienta, errores por código `WA_*` y p50/p95 de duración. Cada `tools/call` se registra en un ring buffer (500 entradas) persistido en `audit/wa-metrics.json` bajo `Mutex`.
+- **Lotes JSON-RPC** (#50): una línea con un array de peticiones produce un array de respuestas; las notificaciones dentro del lote no responden y un lote vacío devuelve `-32600`.
+- **Capacidades nuevas** (#42/#43/#48): `logging`, `notifications/message` en errores de herramienta, `notifications/progress` cuando la petición trae `_meta.progressToken`, y `experimental: { metrics: {} }`.
+- **Paginación por cursor** (#39) en `wa_list_chats`: `cursor` (opaco, codifica el offset) y `nextCursor` en `structuredContent` cuando la página viene llena. `offset` sigue funcionando.
+- **`response_format`** (#40) en `wa_read_chat` y `waweb_read_chat`: `concise` (solo texto) o `detailed` (texto + metadatos). Por compatibilidad, `wa_read_chat` usa `concise` por defecto y `waweb_read_chat` usa `detailed`.
+- **`--no-send` / `WA_NO_SEND=1`** (#62): bloquea envíos reales aunque vengan con `confirm:true`; `dryRun` sigue permitido.
+- **`privacyMode`** (#63) en `wa-config.json`: enmascara los números de contacto en la auditoría (conserva los últimos 4 dígitos).
+- **Debounce del estado** (#66): máximo un guardado cada 500 ms por directorio; el último estado pendiente se escribe al salir (`flush`).
+- **Timeouts adaptativos** (#74): si un subproceso tarda más del 80% del timeout, la salida incluye un aviso para ajustar `wa-config.json`.
+- **Ejecutor inyectable** (#80): `dispatch::Runner` permite probar el despacho con un fake (gate dryRun/confirm, idempotencia, allowlist, cooldown, límite diario, concurrencia).
+
+## Pruebas
+
+`cargo test` cubre unidades, paridad con los fixtures JS e integración por stdio, además de property tests con `proptest` (#79) y fuzz sencillo de líneas/lotes JSON-RPC contra el binario (#64/#65).
+
+> **Nota sobre `proptest`**: se fija en `=1.4.0` (con `tempfile` 3.8.1 y `getrandom` 0.2.10) porque las versiones nuevas arrastran `windows-sys`/`getrandom` con `raw-dylib`, y el toolchain GNU de esta máquina no trae `as.exe` para que `dlltool` genere las librerías de importación. Al actualizar, verifica que `cargo test` siga compilando en `x86_64-pc-windows-gnu`.
 
 ### Notas del port de campañas
 
 - Sin dependencias nuevas: `DateTime` guarda instantes absolutos (ms desde epoch) y calcula la hora local con el offset del sistema una vez por proceso (Windows vía `kernel32`; otras plataformas asumen UTC). El JS usa la zona horaria completa por fecha: un plan que cruce un cambio de horario de verano puede desviarse una hora.
+- `DateTime::parse` acota el año a ±100 000 000 para que la aritmética en milisegundos nunca desborde `i64`.
 - El CLI de `campaign.js` no se porta; `campaign.rs` expone el planificador (`plan_campaign`), el estado (`load_state`/`save_state`) y los tipos.
 - El RNG inyectable es `Fn() -> f64` (no `FnMut`) para respetar `plan_campaign(&PlanInput)`; para secuencias usa `Cell`/`RefCell`. Por defecto se usa el LCG de `humanizer` con semilla del reloj.
 - `State.contacts` es `BTreeMap` (orden por clave, no de inserción) y solo conserva `lastAt` de cada contacto: los campos extra de un registro no sobreviven al round-trip JSON.

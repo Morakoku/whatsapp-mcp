@@ -8,9 +8,18 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const readline = require('node:readline');
-const { normalizeTo, clampInt, withCode, validFilePath, truncate, allowlistMatch } = require('./lib');
+const {
+  normalizeTo, clampInt, withCode, validFilePath, truncate, allowlistMatch,
+  mimeTypeFor, parseBrowseTabs, pickWaTab, privateAuditEntry, noSendBlocked,
+  toCsv, timeStamp, safeJson, formatMessagesText, formatChatsText, formatSearchText, labelPattern
+} = require('./lib');
+const { detectLang, labels } = require('./i18n');
 const { planCampaign, loadState: loadCampaignState } = require('./campaign');
 const { humanize, checkCopy } = require('./humanizer');
+
+// --no-send equivale a WA_NO_SEND=1: bloquea envíos reales (demos y pruebas).
+if (process.argv.includes('--no-send')) process.env.WA_NO_SEND = '1';
+
 
 const WA_PS1 = path.join(__dirname, 'wa.ps1');
 const AUDIT_DIR = path.join(__dirname, 'audit');
@@ -27,7 +36,9 @@ const DEFAULTS = {
   quietHours: { enabled: false, start: 20, end: 7 },
   timeouts: { appMs: 180000, browseMs: 180000 },
   audit: { maxBytes: 5242880, keepFiles: 3 },
-  allowedRoots: []               // raíces permitidas para wa_send_file (vacío = cualquiera, salvo UNC)
+  allowedRoots: [],              // raíces permitidas para wa_send_file (vacío = cualquiera, salvo UNC)
+  privacyMode: false,            // true = enmascara números de teléfono en audit/
+  wawebMaxFileBytes: 16 * 1024 * 1024 // máximo para waweb_send_file (se incrusta en el script)
 };
 
 function loadConfig() {
@@ -53,6 +64,8 @@ function loadConfig() {
   cfg.timeouts.browseMs = Math.max(1000, num(cfg.timeouts.browseMs, DEFAULTS.timeouts.browseMs));
   cfg.audit.maxBytes = Math.max(1024, num(cfg.audit.maxBytes, DEFAULTS.audit.maxBytes));
   cfg.audit.keepFiles = Math.max(1, num(cfg.audit.keepFiles, DEFAULTS.audit.keepFiles));
+  cfg.privacyMode = cfg.privacyMode === true;
+  cfg.wawebMaxFileBytes = Math.max(1024, num(cfg.wawebMaxFileBytes, DEFAULTS.wawebMaxFileBytes));
   return cfg;
 }
 const CONFIG = loadConfig();
@@ -110,14 +123,14 @@ function audit(entry) {
         fs.renameSync(file, file + '.1');
       }
     } catch { }
-    fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n');
+    fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...(CONFIG.privacyMode ? privateAuditEntry(entry) : entry) }) + '\n');
   } catch { }
 }
 
 // --- Procesos en vuelo (para cancelación) ---
 const inflight = new Map(); // requestId -> ChildProcess
 
-function execTracked(reqId, bin, args, opts) {
+function execTracked(reqId, bin, args, { input, ...opts } = {}) {
   return new Promise((resolve) => {
     const child = execFile(bin, args, opts, (err, stdout, stderr) => {
       if (reqId !== undefined) inflight.delete(reqId);
@@ -127,6 +140,8 @@ function execTracked(reqId, bin, args, opts) {
       resolve({ isError: false, text: out });
     });
     if (reqId !== undefined) inflight.set(reqId, child);
+    // Scripts grandes (base64 de adjuntos) van por stdin: `browse execute --file -`.
+    if (input !== undefined && child.stdin) child.stdin.end(input);
   });
 }
 
@@ -141,30 +156,93 @@ async function runWa(args, reqId) {
 const BROWSE = process.env.BROWSE_BIN || path.join(os.homedir(), '.local', 'bin', 'browse.exe');
 const WA_TAB = 'whatsapp-web';
 
-async function runBrowse(args, reqId) {
+async function runBrowse(args, reqId, opts = {}) {
   if (!fs.existsSync(BROWSE)) {
     return { isError: true, text: `CLI browse no encontrado (${BROWSE}). Instálalo o define la variable BROWSE_BIN.` };
   }
   const r = await execTracked(reqId, BROWSE, args,
-    { timeout: CONFIG.timeouts.browseMs, maxBuffer: 20 * 1024 * 1024, windowsHide: true });
+    { timeout: CONFIG.timeouts.browseMs, maxBuffer: 20 * 1024 * 1024, windowsHide: true, input: opts.input });
   if (r.isError) return withCode(r);
   const idx = r.text.indexOf('Console:');
   const text = idx >= 0 ? r.text.slice(idx + 'Console:'.length).trim() : r.text;
   return { isError: false, text: text || '(sin salida)' };
 }
 
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const TAB_BUSY_RETRIES = 4;
+
+// #24: reutiliza una pestaña existente del agente (o prestada por el usuario) si ya
+// apunta a WhatsApp Web; #25: si está ocupada, espera y reintenta antes de abrir otra.
 async function ensureWaTab(reqId) {
-  return runBrowse(['tabs', 'new', '--id', WA_TAB, '--url', 'https://web.whatsapp.com', '--keep-open'], reqId);
+  for (let attempt = 0; attempt <= TAB_BUSY_RETRIES; attempt++) {
+    const listed = await runBrowse(['tabs'], reqId);
+    const wa = listed.isError ? null : pickWaTab(parseBrowseTabs(listed.text));
+    if (wa && !wa.busy) {
+      return { isError: false, text: `Reutilizando pestaña existente: ${wa.id} (${wa.url}).`, tabId: wa.id };
+    }
+    if (!wa) break;
+    if (attempt < TAB_BUSY_RETRIES) await sleep(1500 * (attempt + 1));
+  }
+  const tab = await runBrowse(['tabs', 'new', '--id', WA_TAB, '--url', 'https://web.whatsapp.com', '--keep-open'], reqId);
+  return { ...tab, tabId: WA_TAB };
 }
 
 async function runWaWeb(script, reqId) {
   const tab = await ensureWaTab(reqId);
   if (tab.isError) return tab;
-  return runBrowse(['execute', '--tab', WA_TAB, '--code', script], reqId);
+  // Los scripts con base64 (adjuntos) pueden superar el límite de línea de comandos: stdin.
+  const viaStdin = script.length > 16000;
+  const args = ['execute', '--tab', tab.tabId, ...(viaStdin ? ['--file', '-'] : ['--code', script])];
+  return runBrowse(args, reqId, viaStdin ? { input: script } : {});
 }
+
+// #30: idioma de la interfaz a partir de un snapshot del DOM, usando i18n.detectLang.
+async function detectWebLang(reqId) {
+  const r = await runWaWeb(`
+const sample = await page.evaluate(() => (document.body ? document.body.innerText : '').slice(0, 4000));
+console.log(JSON.stringify({ sample }));
+`, reqId);
+  if (r.isError) return null;
+  const data = safeJson(r.text);
+  return detectLang(data && data.sample);
+}
+
+// --- Ayudas para generar scripts de Playwright ---
+const jsStr = (v) => JSON.stringify(v);
+function ariaSelector(key, lang) {
+  return labels(key, lang)
+    .map(l => `[aria-label*="${String(l).replace(/"/g, '\\"')}"], [title*="${String(l).replace(/"/g, '\\"')}"]`)
+    .join(', ');
+}
+// Prefijo común: espera helper, recuperación del aviso "WhatsApp abierto en otra ventana" (#31).
+function jsPrelude() {
+  return `
+const __sleep = (ms) => (page.waitForTimeout ? page.waitForTimeout(ms) : page.evaluate((m) => new Promise(r => setTimeout(r, m)), ms));
+async function __useHere() {
+  for (const name of [/Usar aquí/i, /Use here/i]) {
+    const b = page.getByRole('button', { name }).first();
+    if (await b.isVisible().catch(() => false)) { await b.click().catch(() => {}); await __sleep(1200); return true; }
+  }
+  return false;
+}
+await __useHere();
+`;
+}
+// Elige literal ES/EN según el idioma detectado (o ambos si no hay señal).
+function jsPick(lang) {
+  const l = jsStr(lang);
+  return `const __pick = (es, en) => new RegExp(${l} === 'en' ? en : ${l} === 'es' ? es : (es + '|' + en), 'i');`;
+}
+
 
 const jsOpenChat = (to) => `
 const to = ${JSON.stringify(to)};
+// #31: si WhatsApp avisa de que está abierto en otra ventana, continúa aquí.
+const __useHereBtn = page.getByRole('button', { name: /Usar aquí|Use here/i }).first();
+if (await __useHereBtn.isVisible().catch(() => false)) {
+  await __useHereBtn.click().catch(() => {});
+  if (page.waitForTimeout) await page.waitForTimeout(1200); else await page.evaluate(() => new Promise(r => setTimeout(r, 1200)));
+}
 let search = page.locator('input[aria-label*="Buscar"], input[aria-label*="Search"]').first();
 if (!(await search.isVisible().catch(() => false))) {
   await page.reload({ waitUntil: 'domcontentloaded' });
@@ -290,11 +368,12 @@ async function throttleSend() {
 const INSTRUCTIONS =
   '¡Hola! Soy whatsapp-mcp, tu asistente de WhatsApp en este PC (cuenta ya vinculada, sin QR). ' +
   'Dos canales: (1) app de escritorio: wa_open_app, wa_list_chats, wa_search_chats, wa_open_chat, wa_read_chat, wa_send_text, wa_send_file (toma el foco unos segundos); ' +
-  '(2) navegador en segundo plano: waweb_open, waweb_list_chats, waweb_read_chat, waweb_send_text (no roba el foco si Edge está conectado). ' +
+  '(2) navegador en segundo plano: waweb_open, waweb_status, waweb_list_chats, waweb_read_chat, waweb_search_messages, waweb_send_text, waweb_send_file, waweb_reply, waweb_mark_read, waweb_download_media, waweb_export_contacts (no roba el foco si Edge está conectado). ' +
   'También wa_status, wa_help y wa_campaign_plan (planifica campañas SOLO para clientes que ya escribieron, con cooldown y copy personalizado; no envía nada). ' +
   'Tutorial: prepara el canal (wa_open_app o waweb_open) → oriéntate (wa_list_chats / waweb_list_chats) → lee (wa_read_chat) → ' +
   'envía con dryRun:true para revisar y luego confirm:true para enviar de verdad. ' +
-  'Cada envío real queda en audit/, hay cooldown por contacto y límite diario (wa-config.json).';
+  'Cada envío real queda en audit/, hay cooldown por contacto y límite diario (wa-config.json). ' +
+  'Config extra: privacyMode:true enmascara números en audit/; WA_NO_SEND=1 (o --no-send) bloquea todos los envíos reales.';
 
 const OUTPUT_SCHEMA = {
   type: 'object',
@@ -311,6 +390,11 @@ const SEND_EXTRA = {
   dryRun: { type: 'boolean', description: 'Si es true, escribe el texto/adjunta el archivo y lo descarta sin enviar (recomendado primero)' },
   confirm: { type: 'boolean', description: 'Debe ser true para enviar de verdad (o usa dryRun:true)' },
   idempotencyKey: { type: 'string', description: 'Clave opcional para no duplicar un envío si el cliente reintenta la llamada' }
+};
+const RESPONSE_FORMAT = { type: 'string', enum: ['json', 'text'], description: 'Formato de salida: json (default, estructurado) o text (legible)' };
+const PAGING = {
+  limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Máximo de elementos a devolver' },
+  offset: { type: 'integer', minimum: 0, description: 'Cuántos elementos saltar desde el final (default 0)' }
 };
 
 const TOOLS = [
@@ -415,22 +499,60 @@ const TOOLS = [
   {
     name: 'waweb_list_chats',
     title: 'Listar chats (navegador)',
-    description: 'Lista chats recientes leyendo la base local de WhatsApp Web en la pestaña (funciona en segundo plano). Solo lectura.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description: 'Lista chats recientes leyendo la base local de WhatsApp Web en la pestaña (funciona en segundo plano). Solo lectura; admite limit/offset y response_format.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { ...PAGING.limit, maximum: 200, description: 'Máximo de chats (default 40)' },
+        offset: { ...PAGING.offset },
+        response_format: RESPONSE_FORMAT
+      },
+      additionalProperties: false
+    },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
   },
   {
     name: 'waweb_read_chat',
     title: 'Leer chat (navegador)',
-    description: 'Abre un chat en la pestaña de WhatsApp Web y devuelve sus últimos mensajes renderizados. Funciona en segundo plano. Solo lectura.',
+    description: 'Abre un chat en la pestaña de WhatsApp Web y devuelve sus últimos mensajes renderizados con hora y dirección (entrante/saliente). Funciona en segundo plano. Solo lectura; admite last/offset y response_format.',
     inputSchema: {
       type: 'object',
-      properties: { ...TO, last: { type: 'integer', minimum: 1, maximum: 50, description: 'Cuántos mensajes devolver (default 12, máximo 50)' } },
+      properties: {
+        ...TO,
+        last: { type: 'integer', minimum: 1, maximum: 50, description: 'Cuántos mensajes devolver (default 12, máximo 50)' },
+        offset: { ...PAGING.offset, description: 'Cuántos mensajes saltar desde el final (default 0)' },
+        response_format: RESPONSE_FORMAT
+      },
       required: ['to'], additionalProperties: false
     },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
+  },
+  {
+    name: 'waweb_search_messages',
+    title: 'Buscar mensajes (navegador)',
+    description: 'Abre el buscador interno del chat en WhatsApp Web, busca un texto y devuelve las coincidencias con el contexto de los mensajes vecinos. Solo lectura.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...TO,
+        query: { type: 'string', description: 'Texto a buscar dentro del chat' },
+        limit: { ...PAGING.limit, maximum: 100, description: 'Máximo de coincidencias (default 20)' },
+        response_format: RESPONSE_FORMAT
+      },
+      required: ['to', 'query'], additionalProperties: false
+    },
+    outputSchema: OUTPUT_SCHEMA,
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
+  },
+  {
+    name: 'waweb_status',
+    title: 'Estado de Edge y la pestaña (navegador)',
+    description: 'Reporta el estado del navegador conectado (browse status) y si existe la pestaña de WhatsApp Web, con su id, URL y si está ocupada. Solo lectura.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    outputSchema: OUTPUT_SCHEMA,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   },
   {
     name: 'waweb_send_text',
@@ -439,6 +561,77 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { ...TO, text: { type: 'string', description: 'Texto a enviar' }, ...SEND_EXTRA }, required: ['to', 'text'], additionalProperties: false },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
+  },
+  {
+    name: 'waweb_send_file',
+    title: 'Enviar archivo (navegador)',
+    description: 'Adjunta un archivo (documento) en WhatsApp Web y lo envía con pie de mensaje opcional, en segundo plano. dryRun primero; confirm:true para enviar. Límite: wawebMaxFileBytes (wa-config.json).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...TO, path: { type: 'string', description: 'Ruta absoluta del archivo en este PC' },
+        caption: { type: 'string', description: 'Pie de mensaje opcional' }, ...SEND_EXTRA
+      },
+      required: ['to', 'path'], additionalProperties: false
+    },
+    outputSchema: OUTPUT_SCHEMA,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
+  },
+  {
+    name: 'waweb_reply',
+    title: 'Responder citando (navegador)',
+    description: 'Responde citando un mensaje del chat en WhatsApp Web: abre el menú del mensaje → Responder, escribe la respuesta y la envía. dryRun primero; confirm:true para enviar.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...TO,
+        text: { type: 'string', description: 'Texto de la respuesta' },
+        quote: { type: 'string', description: 'Fragmento del mensaje a citar (default: el último mensaje entrante)' },
+        ...SEND_EXTRA
+      },
+      required: ['to', 'text'], additionalProperties: false
+    },
+    outputSchema: OUTPUT_SCHEMA,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
+  },
+  {
+    name: 'waweb_mark_read',
+    title: 'Marcar chat como leído (navegador)',
+    description: 'Abre el chat y pulsa menú → "Marcar como leído" si existe. En WhatsApp Web abrir el chat ya lo marca leído, así que esto es un refuerzo.',
+    inputSchema: { type: 'object', properties: { ...TO }, required: ['to'], additionalProperties: false },
+    outputSchema: OUTPUT_SCHEMA,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: 'waweb_download_media',
+    title: 'Descargar media (navegador)',
+    description: 'En el chat abierto, pulsa el botón de descarga del último mensaje con media (o del que coincida con match) y reporta qué se descargó. No envía nada.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...TO,
+        match: { type: 'string', description: 'Texto que debe contener el mensaje con media (opcional)' },
+        last: { type: 'integer', minimum: 1, maximum: 100, description: 'Cuántos mensajes mirar hacia atrás (default 20)' }
+      },
+      required: ['to'], additionalProperties: false
+    },
+    outputSchema: OUTPUT_SCHEMA,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: 'waweb_export_contacts',
+    title: 'Exportar contactos a CSV (navegador)',
+    description: 'Lee los contactos de WhatsApp Web y escribe un CSV (id,name,phone) en audit/ o media/. Solo lectura de WhatsApp; el CSV queda en este PC.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { ...PAGING.limit, maximum: 5000, description: 'Máximo de contactos (default 500)' },
+        outputDir: { type: 'string', enum: ['audit', 'media'], description: 'Carpeta de destino (default audit)' }
+      },
+      additionalProperties: false
+    },
+    outputSchema: OUTPUT_SCHEMA,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false }
   },
   {
     name: 'wa_campaign_plan',
@@ -527,21 +720,27 @@ function sendGate(a) {
 async function dispatch(name, a = {}, reqId) {
   if (!TOOLS.find(t => t.name === name)) return { unknown: true };
 
-  if (['wa_open_chat', 'wa_read_chat', 'wa_send_text', 'wa_send_file', 'wa_search_chats', 'waweb_read_chat', 'waweb_send_text'].includes(name)) {
+  if (['wa_open_chat', 'wa_read_chat', 'wa_send_text', 'wa_send_file', 'wa_search_chats',
+    'waweb_read_chat', 'waweb_send_text', 'waweb_send_file', 'waweb_reply', 'waweb_search_messages',
+    'waweb_mark_read', 'waweb_download_media'].includes(name)) {
     const e = requireStr(a, 'to', 'Ejemplo: {"to": "@contacto"} o {"to": "3000000000"}.');
     if (e) return e;
     a.to = normalizeTo(a.to);
   }
-  if (name === 'wa_send_text' || name === 'waweb_send_text') {
+  if (['wa_send_text', 'waweb_send_text', 'waweb_reply'].includes(name)) {
     const e = requireStr(a, 'text', 'Ejemplo: {"to": "3000000000", "text": "Hola", "dryRun": true}');
     if (e) return e;
   }
-  if (name === 'wa_send_file') {
+  if (name === 'waweb_search_messages') {
+    const e = requireStr(a, 'query', 'Ejemplo: {"to": "@contacto", "query": "pedido"}');
+    if (e) return e;
+  }
+  if (name === 'wa_send_file' || name === 'waweb_send_file') {
     const e = requireStr(a, 'path', 'Debe ser una ruta absoluta existente.');
     if (e) return e;
     // Rechazar UNC/dispositivo ANTES de tocar el filesystem (evita autenticación SMB/NTLM).
     if (/^[\\\\/]{2}/.test(a.path)) return invalid('Las rutas UNC o de dispositivo (\\\\servidor, //servidor, \\\\?\\, \\\\.\\) no están permitidas.');
-    const v = validFilePath(a.path);
+    const v = validFilePath(a.path, name === 'waweb_send_file' ? { maxBytes: CONFIG.wawebMaxFileBytes } : {});
     if (!v.ok) return invalid(v.error);
     const roots = Array.isArray(CONFIG.allowedRoots) ? CONFIG.allowedRoots : [];
     if (roots.length) {
@@ -551,12 +750,15 @@ async function dispatch(name, a = {}, reqId) {
     }
   }
 
-  const isSend = name === 'wa_send_text' || name === 'wa_send_file' || name === 'waweb_send_text';
+  const isSend = ['wa_send_text', 'wa_send_file', 'waweb_send_text', 'waweb_send_file', 'waweb_reply'].includes(name);
   const realSend = isSend && a.dryRun !== true;
   if (isSend) {
     const gate = sendGate(a);
     if (gate && gate.cached) return gate;
     if (gate) return gate;
+  }
+  if (realSend && noSendBlocked(process.env)) {
+    return { isError: true, code: 'WA_NO_SEND', text: 'Modo --no-send activo (WA_NO_SEND=1): no se envían mensajes reales. Usa dryRun:true para probar.' };
   }
   if (realSend) {
     const pol = checkContactPolicy(a.to);
@@ -602,13 +804,30 @@ async function dispatch(name, a = {}, reqId) {
       args = ['file', '-To', a.to, '-Path', a.path, '-Caption', typeof a.caption === 'string' ? a.caption : ''];
       if (a.dryRun === true) args.push('-DryRun');
       break;
+    case 'waweb_status': {
+      const st = await runBrowse(['status', '--json'], reqId);
+      const tabsRes = await runBrowse(['tabs'], reqId);
+      const tabs = tabsRes.isError ? [] : parseBrowseTabs(tabsRes.text);
+      const wa = pickWaTab(tabs);
+      const browser = safeJson(st.text);
+      return {
+        isError: false,
+        text: JSON.stringify({
+          navegador: browser !== null ? browser : (st.text || '(sin salida)'),
+          pestana: wa ? { id: wa.id, url: wa.url, titulo: wa.title, ocupada: !!wa.busy } : null,
+          pestanasListadas: tabs.length
+        }, null, 1)
+      };
+    }
     case 'waweb_open': {
       const tab = await ensureWaTab(reqId);
-      return tab.isError ? tab : { isError: false, text: 'Pestaña de WhatsApp Web lista.' };
+      return tab.isError ? tab : { isError: false, text: 'Pestaña de WhatsApp Web lista. ' + tab.text };
     }
-    case 'waweb_list_chats':
+    case 'waweb_list_chats': {
+      const limit = clampInt(a.limit, { min: 1, max: 200, def: 40 });
+      const offset = Math.max(0, Number.isInteger(a.offset) ? a.offset : 0);
       wawebRun = runWaWeb(`
-const res = await page.evaluate(async () => {
+const res = await page.evaluate(async ({ limit, offset }) => {
   const open = (n) => new Promise((res, rej) => { const q = indexedDB.open(n); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
   const req = (q) => new Promise((res, rej) => { q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
   const db = await open('model-storage');
@@ -621,21 +840,62 @@ const res = await page.evaluate(async () => {
     if (!nm) continue;
     for (const k of [c.id, c.accountLid, c.phoneNumber]) if (k) byId.set(String(k), nm);
   }
-  return all.filter(c => (c.t || 0) > 0).sort((a, b) => (b.t || 0) - (a.t || 0)).slice(0, 40)
+  return all.filter(c => (c.t || 0) > 0).sort((a, b) => (b.t || 0) - (a.t || 0)).slice(offset, offset + limit)
     .map(c => ({ id: c.id, name: c.name || byId.get(String(c.id)) || null, fecha: new Date((c.t || 0) * 1000).toISOString(), noLeidos: c.unreadCount || 0 }));
-});
+}, { limit: ${limit}, offset: ${offset} });
 console.log(JSON.stringify(res, null, 1));
 `, reqId);
       break;
+    }
     case 'waweb_read_chat': {
       const n = clampInt(a.last, { min: 1, max: 50, def: 12 });
-      wawebRun = runWaWeb(jsOpenChat(a.to) + `
-if (page.waitForTimeout) { await page.waitForTimeout(900); } else { await page.evaluate(() => new Promise(r => setTimeout(r, 900))); }
-const msgs = await page.evaluate((n) => {
-  const els = [...document.querySelectorAll('#main .copyable-text')];
-  return els.map(e => ({ pre: e.getAttribute('data-pre-plain-text') || '', texto: (e.innerText || '').replace(/\\n+/g, ' ').trim().slice(0, 500) })).slice(-n);
-}, ${n});
+      const off = Math.max(0, Number.isInteger(a.offset) ? a.offset : 0);
+      wawebRun = runWaWeb(jsPrelude() + jsOpenChat(a.to) + `
+await __sleep(900);
+const msgs = await page.evaluate(({ n, off }) => {
+  const clean = (s) => (s || '').replace(/\\n+/g, ' ').trim();
+  const all = [...document.querySelectorAll('#main .copyable-text')].map(e => {
+    const pre = e.getAttribute('data-pre-plain-text') || '';
+    const m = pre.match(/^\\[(.*?)\\]\\s*(.*?):\\s*$/);
+    const inside = m ? m[1] : '';
+    const autor = m ? m[2].trim() : '';
+    const timeMatch = inside.match(/\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\s*(?:[ap]\\.?\\s?m\\.?)?/i);
+    const hora = timeMatch ? timeMatch[0].trim() : null;
+    const holder = e.closest('[data-id]') || e.parentElement;
+    const dataId = (holder && holder.getAttribute && holder.getAttribute('data-id')) || '';
+    const cls = String((holder && holder.className) || '');
+    const saliente = /^true_/.test(dataId) || /message-out/.test(cls);
+    return { hora, de: saliente ? 'yo' : (autor || 'contacto'), texto: clean(e.innerText).slice(0, 800) };
+  });
+  const start = Math.max(0, all.length - n - off);
+  return all.slice(start, off ? all.length - off : undefined);
+}, { n: ${n}, off: ${off} });
 console.log(JSON.stringify(msgs, null, 1));
+`, reqId);
+      break;
+    }
+    case 'waweb_search_messages': {
+      const limit = clampInt(a.limit, { min: 1, max: 100, def: 20 });
+      wawebRun = runWaWeb(jsPrelude() + jsOpenChat(a.to) + `
+await __sleep(600);
+const searchBtn = page.locator('#main header [data-testid="chat-search"], #main header span[data-icon="search"], #main header [aria-label*="Buscar"], #main header [aria-label*="Search"]').first();
+await searchBtn.click({ timeout: 10000 });
+await __sleep(600);
+const input = page.locator('#main header input, #main input[type="text"], #main [contenteditable="true"]').first();
+await input.fill(${jsStr(a.query)});
+await __sleep(900);
+const searchResult = await page.evaluate(({ q, limit }) => {
+  const clean = (s) => (s || '').replace(/\\n+/g, ' ').trim();
+  const rows = [...document.querySelectorAll('#main [role="row"]')].map(r => clean(r.innerText)).filter(Boolean);
+  const needle = q.toLowerCase();
+  const hits = [];
+  rows.forEach((t, i) => {
+    if (t.toLowerCase().includes(needle)) hits.push({ texto: t.slice(0, 400), antes: (rows[i - 1] || '').slice(0, 200), despues: (rows[i + 1] || '').slice(0, 200) });
+  });
+  return { consulta: q, total: hits.length, coincidencias: hits.slice(0, limit) };
+}, { q: ${jsStr(a.query)}, limit: ${limit} });
+await page.keyboard.press('Escape').catch(() => {});
+console.log(JSON.stringify(searchResult, null, 1));
 `, reqId);
       break;
     }
@@ -657,11 +917,173 @@ ${finalStep}
 `, reqId);
       break;
     }
+    case 'waweb_send_file': {
+      const dry = a.dryRun === true;
+      const caption = typeof a.caption === 'string' ? a.caption : '';
+      const fileName = path.basename(a.path);
+      const mime = mimeTypeFor(fileName);
+      let b64;
+      try { b64 = fs.readFileSync(a.path).toString('base64'); } catch (e) { return invalid('No se pudo leer el archivo: ' + e.message); }
+      const lang = await detectWebLang(reqId);
+      wawebRun = runWaWeb(jsPrelude() + jsPick(lang) + jsOpenChat(a.to) + `
+const FILE = { name: ${jsStr(fileName)}, mimeType: ${jsStr(mime)}, data: ${jsStr(b64)} };
+const payload = (() => {
+  try { if (typeof Buffer !== 'undefined') return { name: FILE.name, mimeType: FILE.mimeType, buffer: Buffer.from(FILE.data, 'base64') }; } catch (e) {}
+  return FILE; // el runner acepta { name, data } con base64
+})();
+const attach = page.locator(${jsStr(ariaSelector('attach', lang))}).first();
+await attach.waitFor({ timeout: 20000 });
+const chooserPromise = (typeof page.waitForEvent === 'function')
+  ? page.waitForEvent('filechooser', { timeout: 15000 }).catch(() => null)
+  : Promise.resolve(null);
+await attach.click();
+const docItem = page.locator('[role="menuitem"], li, button').filter({ hasText: new RegExp(${jsStr(labelPattern('document', lang))}, 'i') }).first();
+if (await docItem.isVisible().catch(() => false)) await docItem.click();
+else await page.getByText(new RegExp(${jsStr(labelPattern('document', lang))}, 'i')).first().click();
+const chooser = await chooserPromise;
+if (chooser && typeof chooser.setFiles === 'function') await chooser.setFiles(payload);
+else await page.locator('input[type="file"]').last().setInputFiles(payload);
+await __sleep(1500);
+if (${jsStr(caption)}) {
+  const capBox = page.locator('[contenteditable="true"]').last();
+  await capBox.click().catch(() => {});
+  await page.keyboard.insertText(${jsStr(caption)});
+  await __sleep(300);
+}
+${dry ? `await page.keyboard.press('Escape');
+await __sleep(800);
+const discard = page.locator('[role="button"], button').filter({ hasText: __pick('Descartar', 'Discard') }).first();
+if (await discard.isVisible().catch(() => false)) await discard.click().catch(() => {});
+console.log('DryRun: archivo adjuntado y descartado (no enviado).');` : `const sendBtn = page.locator(${jsStr(ariaSelector('send', lang))}).last();
+if (await sendBtn.isVisible().catch(() => false)) await sendBtn.click(); else await page.keyboard.press('Enter');
+await __sleep(1500);
+const verifiedOk = await page.evaluate((name) => ((document.querySelector('#main') || {}).innerText || '').includes(name), ${jsStr(fileName)});
+if (!verifiedOk) throw new Error('Adjunto enviado pero no se pudo verificar en pantalla');
+console.log('Archivo enviado y verificado a ' + ${jsStr(a.to)});`}
+`, reqId);
+      break;
+    }
+    case 'waweb_reply': {
+      const dry = a.dryRun === true;
+      const quote = typeof a.quote === 'string' ? a.quote : '';
+      const lang = await detectWebLang(reqId);
+      wawebRun = runWaWeb(jsPrelude() + jsPick(lang) + jsOpenChat(a.to) + `
+let quote = ${jsStr(quote)};
+if (!quote) {
+  quote = await page.evaluate(() => {
+    const rows = [...document.querySelectorAll('#main [role="row"]')].filter(r => /message-in/.test(String(r.className)) || r.querySelector('.message-in'));
+    const last = rows[rows.length - 1];
+    return last ? (last.innerText || '').replace(/\\n+/g, ' ').trim().slice(0, 120) : '';
+  });
+}
+if (!quote) throw new Error('No hay mensaje al que responder');
+const target = page.locator('#main [role="row"]').filter({ hasText: quote }).last();
+await target.hover();
+const menu = target.locator('[aria-label*="Menú"], [aria-label*="Menu"], [data-testid="msg-menu"], span[data-icon="down-context"]').first();
+await menu.click({ timeout: 10000 });
+await __sleep(500);
+const replyItem = page.locator('[role="menuitem"], li, button').filter({ hasText: __pick('Responder', 'Reply') }).first();
+await replyItem.click();
+await __sleep(500);
+const composeBox = page.locator('footer [contenteditable="true"], footer [role="textbox"]').first();
+await composeBox.click();
+await page.keyboard.insertText(${jsStr(a.text)});
+${dry ? `await page.keyboard.press('Control+A');
+await page.keyboard.press('Backspace');
+await page.keyboard.press('Escape');
+console.log('DryRun: respuesta citada escrita y descartada.');` : `await page.keyboard.press('Enter');
+await __sleep(900);
+const verifiedOk = await page.evaluate((t) => ((document.querySelector('#main') || {}).innerText || '').includes(t), ${jsStr(a.text)});
+if (!verifiedOk) throw new Error('Respuesta enviada pero no verificada en pantalla');
+console.log('Respuesta enviada a ' + ${jsStr(a.to)});`}
+`, reqId);
+      break;
+    }
+    case 'waweb_mark_read': {
+      const lang = await detectWebLang(reqId);
+      wawebRun = runWaWeb(jsPrelude() + jsPick(lang) + jsOpenChat(a.to) + `
+await __sleep(600);
+let resultado = 'El chat quedó marcado como leído al abrirlo (comportamiento normal de WhatsApp Web).';
+const menu = page.locator('#main header [aria-label*="Menú"], #main header [aria-label*="Menu"], #main header [data-testid="menu"]').first();
+if (await menu.isVisible().catch(() => false)) {
+  await menu.click();
+  await __sleep(600);
+  const item = page.locator('[role="menuitem"], li, button').filter({ hasText: __pick('Marcar como leído', 'Mark as read') }).first();
+  if (await item.isVisible().catch(() => false)) { await item.click(); resultado = 'Marcado como leído desde el menú del chat.'; }
+  else { await page.keyboard.press('Escape').catch(() => {}); }
+}
+console.log(resultado);
+`, reqId);
+      break;
+    }
+    case 'waweb_download_media': {
+      const match = typeof a.match === 'string' ? a.match : '';
+      wawebRun = runWaWeb(jsPrelude() + jsOpenChat(a.to) + `
+await __sleep(600);
+const DL = '[data-testid="media-download"], [aria-label*="Descargar"], [aria-label*="Download"]';
+let target = page.locator('#main [role="row"] ' + DL).last();
+if (${jsStr(match)}) {
+  const row = page.locator('#main [role="row"]').filter({ hasText: ${jsStr(match)} }).last();
+  await row.hover().catch(() => {});
+  target = row.locator(DL).first();
+}
+if (!(await target.isVisible().catch(() => false))) {
+  const row = page.locator('#main [role="row"]').last();
+  await row.hover().catch(() => {});
+}
+const count = await page.locator(DL).count();
+if (!count) throw new Error('No hay media descargable en el chat abierto');
+await target.hover().catch(() => {});
+const ariaLabel = await target.getAttribute('aria-label').catch(() => null);
+await target.click({ timeout: 10000 });
+console.log('Descarga iniciada' + (ariaLabel ? ' (' + ariaLabel + ')' : '') + '. Botones de descarga en el chat: ' + count);
+`, reqId);
+      break;
+    }
+    case 'waweb_export_contacts': {
+      wawebRun = runWaWeb(`
+const res = await page.evaluate(async () => {
+  const open = (n) => new Promise((res, rej) => { const q = indexedDB.open(n); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  const req = (q) => new Promise((res, rej) => { q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  const db = await open('model-storage');
+  const all = await req(db.transaction('contact', 'readonly').objectStore('contact').getAll());
+  db.close();
+  return all.map(c => ({ id: String(c.id || ''), name: c.name || c.pushname || '', phone: c.phoneNumber || '' }));
+});
+console.log(JSON.stringify(res));
+`, reqId);
+      break;
+    }
   }
 
   if (realSend) await throttleSend();
 
   let res = wawebRun ? await wawebRun : await runWa(args, reqId);
+
+  // #39/#40: response_format en lecturas del navegador (json por defecto) y export CSV.
+  if (!res.isError) {
+    const fmt = a.response_format === 'text' ? 'text' : 'json';
+    if (fmt === 'text' && ['waweb_read_chat', 'waweb_list_chats', 'waweb_search_messages'].includes(name)) {
+      const data = safeJson(res.text);
+      const asText = name === 'waweb_read_chat' ? formatMessagesText(data)
+        : name === 'waweb_list_chats' ? formatChatsText(data)
+          : formatSearchText(data);
+      if (asText) res = { ...res, text: asText };
+    }
+    if (name === 'waweb_export_contacts') {
+      const parsed = safeJson(res.text);
+      const rows = (Array.isArray(parsed) ? parsed : []).slice(0, clampInt(a.limit, { min: 1, max: 5000, def: 500 }));
+      const dir = a.outputDir === 'media' ? MEDIA_DIR : AUDIT_DIR;
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, `contacts-${timeStamp()}.csv`);
+        fs.writeFileSync(file, '\ufeff' + toCsv(rows, ['id', 'name', 'phone']));
+        res = { ...res, text: `Contactos exportados: ${rows.length} → ${file}` };
+      } catch (e) {
+        res = { isError: true, text: 'No se pudo escribir el CSV: ' + e.message };
+      }
+    }
+  }
 
   // Verificación post-envío (solo app): releer el chat y comprobar el texto.
   // El envío se contabiliza igual: la verificación nunca afecta a cooldown/límite diario.
@@ -782,7 +1204,7 @@ rl.on('line', async (line) => {
     const args = (params && params.arguments) || {};
     pending++;
     try {
-      const isSendTool = /^wa(web)?_send_/.test(name || '');
+      const isSendTool = /^wa(web)?_send_/.test(name || '') || name === 'waweb_reply';
       const res = isSendTool ? await withSendLock(() => dispatch(name, args, reqId)) : await dispatch(name, args, reqId);
       if (cancelled.delete(reqId)) return; // cancelada por el cliente: no se responde
       if (res && res.unknown) {

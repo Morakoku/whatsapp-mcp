@@ -29,6 +29,10 @@ fn send_extra() -> Value {
     })
 }
 
+fn response_format_param() -> Value {
+    json!({ "type": "string", "enum": ["concise", "detailed"], "description": "concise = solo el texto de los mensajes; detailed = texto + metadatos (remitente/hora o resumen)" })
+}
+
 fn tool(
     name: &str,
     title: &str,
@@ -62,21 +66,24 @@ fn build_tools() -> Vec<Value> {
     let extra = send_extra();
     let v = vec![
         tool("wa_help", "Ayuda / tutorial", "Devuelve el saludo, las capacidades y el tutorial de uso de este servidor WhatsApp MCP.", no_params.clone(), true, false),
+        tool("wa_metrics", "Métricas de uso", "Contadores de uso por herramienta, errores por código WA_* y percentiles de duración (p50/p95) del ring buffer en audit/wa-metrics.json. Solo lectura.", no_params.clone(), true, false),
         tool("wa_status", "Estado del asistente", "Reporta el estado de la app de WhatsApp (ventana/proceso) y del navegador conectado. Útil para diagnosticar antes de operar.", no_params.clone(), true, false),
         tool("wa_open_app", "Abrir WhatsApp", "Abre la app de WhatsApp de escritorio si no está abierta. Úsala antes de cualquier otra herramienta si la app podría estar cerrada.", no_params.clone(), false, false),
-        tool("wa_list_chats", "Listar chats", "Lista los chats de WhatsApp (nombre, último mensaje y hora). Solo lectura; admite paginación con limit/offset.",
+        tool("wa_list_chats", "Listar chats", "Lista los chats de WhatsApp (nombre, último mensaje y hora). Solo lectura; admite paginación con limit/offset o cursor (nextCursor en structuredContent).",
             json!({ "type": "object", "properties": {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Máximo de chats a devolver (default 40)" },
-                "offset": { "type": "integer", "minimum": 0, "description": "Cuántos chats saltar (default 0)" }
+                "offset": { "type": "integer", "minimum": 0, "description": "Cuántos chats saltar (default 0)" },
+                "cursor": { "type": "string", "description": "Cursor opaco devuelto como nextCursor en la respuesta anterior (tiene prioridad sobre offset)" }
             }, "additionalProperties": false }), true, false),
         tool("wa_search_chats", "Buscar chats", "Filtra la lista de chats por texto (nombre, número o contenido) y devuelve las coincidencias. Solo lectura.",
             json!({ "type": "object", "properties": { "to": to_param() }, "required": ["to"], "additionalProperties": false }), true, false),
         tool("wa_open_chat", "Abrir chat", "Abre el chat de un contacto o número en WhatsApp y verifica que sea el destinatario correcto.",
             json!({ "type": "object", "properties": { "to": to_param() }, "required": ["to"], "additionalProperties": false }), false, false),
-        tool("wa_read_chat", "Leer chat", "Abre un chat y devuelve sus últimos mensajes visibles con hora y estado de entrega. Solo lectura.",
+        tool("wa_read_chat", "Leer chat", "Abre un chat y devuelve sus últimos mensajes visibles con hora y estado de entrega. Solo lectura. response_format: concise (solo texto, default) o detailed (texto + metadatos).",
             json!({ "type": "object", "properties": {
                 "to": to_param(),
-                "last": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Cuántos mensajes devolver (default 12, máximo 50)" }
+                "last": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Cuántos mensajes devolver (default 12, máximo 50)" },
+                "response_format": response_format_param()
             }, "required": ["to"], "additionalProperties": false }), true, false),
         tool("wa_send_text", "Enviar mensaje", "Envía un mensaje de texto en un chat de WhatsApp. Acción real e irreversible: primero dryRun:true para revisar; para enviar pasa confirm:true.",
             json!({ "type": "object", "properties": {
@@ -91,10 +98,11 @@ fn build_tools() -> Vec<Value> {
             }, "required": ["to", "path"], "additionalProperties": false }), false, true),
         tool("waweb_open", "Abrir pestaña de WhatsApp Web", "Asegura una pestaña propia de WhatsApp Web en Edge (misma sesión, sin QR) y la deja abierta. Úsala antes de las demás waweb_*.", no_params.clone(), false, false),
         tool("waweb_list_chats", "Listar chats (navegador)", "Lista chats recientes leyendo la base local de WhatsApp Web en la pestaña (funciona en segundo plano). Solo lectura.", no_params.clone(), true, false),
-        tool("waweb_read_chat", "Leer chat (navegador)", "Abre un chat en la pestaña de WhatsApp Web y devuelve sus últimos mensajes renderizados. Funciona en segundo plano. Solo lectura.",
+        tool("waweb_read_chat", "Leer chat (navegador)", "Abre un chat en la pestaña de WhatsApp Web y devuelve sus últimos mensajes renderizados. Funciona en segundo plano. Solo lectura. response_format: detailed (JSON con remitente/hora, default) o concise (solo texto).",
             json!({ "type": "object", "properties": {
                 "to": to_param(),
-                "last": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Cuántos mensajes devolver (default 12, máximo 50)" }
+                "last": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Cuántos mensajes devolver (default 12, máximo 50)" },
+                "response_format": response_format_param()
             }, "required": ["to"], "additionalProperties": false }), true, false),
         tool("waweb_send_text", "Enviar mensaje (navegador)", "Envía un mensaje desde la pestaña de WhatsApp Web en segundo plano (no roba el foco). dryRun primero; confirm:true para enviar.",
             json!({ "type": "object", "properties": {

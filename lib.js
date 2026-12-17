@@ -1,6 +1,7 @@
 // lib.js - utilidades puras de whatsapp-mcp (sin UI, testeables)
 const path = require('node:path');
 const fs = require('node:fs');
+const i18n = require('./i18n');
 
 // Normaliza un destinatario: recorta, colapsa espacios y compacta números.
 function normalizeTo(to) {
@@ -108,4 +109,197 @@ function allowlistMatch(allowlist, key) {
   });
 }
 
-module.exports = { normalizeTo, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate, todayStamp, resolveMedia, allowlistMatch };
+// --- Helpers de UI / idioma ---
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Fuente de regex con las etiquetas ES/EN de una clave de i18n: "Adjuntar|Attach".
+// Sin idioma devuelve todas (útil cuando detectLang no tiene señal clara).
+function labelPattern(key, lang) {
+  return i18n.labels(key, lang).map(escapeRegExp).join('|');
+}
+
+// Tipo MIME aproximado por extensión (para adjuntos de WhatsApp Web).
+const MIME_BY_EXT = {
+  '.pdf': 'application/pdf', '.txt': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv',
+  '.json': 'application/json', '.xml': 'application/xml', '.html': 'text/html',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif',
+  '.mp4': 'video/mp4', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.wav': 'audio/wav',
+  '.zip': 'application/zip', '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+};
+function mimeTypeFor(fileName) {
+  return MIME_BY_EXT[path.extname(String(fileName || '')).toLowerCase()] || 'application/octet-stream';
+}
+
+// Parser tolerante de `browse tabs` (texto de tabla o JSON) -> [{id, url, title, busy}].
+function parseBrowseTabs(text) {
+  const raw = String(text == null ? '' : text).trim();
+  if (!raw) return [];
+  if (/^[[{]/.test(raw)) {
+    try {
+      const data = JSON.parse(raw);
+      const list = Array.isArray(data) ? data : (Array.isArray(data.tabs) ? data.tabs : []);
+      const out = [];
+      for (const t of list) {
+        if (!t || typeof t !== 'object') continue;
+        const id = t.id != null ? t.id : (t.chosenId != null ? t.chosenId : (t.tabId != null ? t.tabId : t.tab));
+        const url = t.url || t.tabUrl || '';
+        if (id == null || !url) continue;
+        out.push({
+          id: String(id), url: String(url), title: String(t.title || ''),
+          busy: t.busy === true || /^(busy|ocupado)$/i.test(String(t.state || ''))
+        });
+      }
+      return out;
+    } catch { }
+  }
+  const out = [];
+  const seen = new Set();
+  for (const line of raw.split(/\r?\n/)) {
+    const l = line.trim();
+    if (!l || /^[-=_|+ ]+$/.test(l)) continue;
+    const m = l.match(/https?:\/\/[^\s"'<>|]+/);
+    if (!m) continue;
+    const url = m[0].replace(/[),.;]+$/, '');
+    const idx = l.indexOf(m[0]);
+    const before = l.slice(0, idx).trim().replace(/[:\-|]+$/, '').trim();
+    const after = l.slice(idx + m[0].length).trim().replace(/^[:\-|]+/, '').trim();
+    const beforeTok = (before.match(/([A-Za-z0-9._-]+)$/) || [])[1];
+    const afterTok = (after.match(/^([A-Za-z0-9._-]+)/) || [])[1];
+    const id = beforeTok || afterTok;
+    if (!id) continue;
+    const key = id + ' ' + url;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      id,
+      url,
+      title: (beforeTok ? after : before).replace(/\b(busy|ocupad[ao]|in use|en uso)\b/gi, '').replace(/\s+/g, ' ').trim(),
+      busy: /\b(busy|ocupad[ao]|in use|en uso)\b/i.test(l)
+    });
+  }
+  return out;
+}
+
+// Primera pestaña que apunta a WhatsApp Web; prefiere una que no esté ocupada.
+function pickWaTab(tabs, host = 'web.whatsapp.com') {
+  if (!Array.isArray(tabs)) return null;
+  const needle = String(host || '').toLowerCase();
+  const hits = tabs.filter(t => t && String(t.url || '').toLowerCase().includes(needle));
+  return hits.find(t => !t.busy) || hits[0] || null;
+}
+
+// data-pre-plain-text de WhatsApp Web: "[4:04 p.m., 16/12/2026] Ana: " -> {hora, fecha, autor}
+function parseMessageMeta(preText) {
+  const s = String(preText || '');
+  const m = s.match(/^\[(.*?)\]\s*(.*?):\s*$/s);
+  const inside = m ? m[1] : '';
+  const autor = m ? m[2].trim() : null;
+  const timeMatch = inside.match(/\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:[ap]\.?\s?m\.?)?/i);
+  const hora = timeMatch ? timeMatch[0].trim() : null;
+  let fecha = hora ? inside.replace(timeMatch[0], '') : inside;
+  fecha = fecha.replace(/^[,\s]+|[,\s]+$/g, '') || null;
+  return { hora, fecha, autor: autor || null };
+}
+
+// Dirección de una burbuja: data-id empieza por true_ (propio) / false_ (entrante),
+// o clases message-out / message-in.
+function messageDirection({ dataId = '', className = '' } = {}) {
+  const id = String(dataId || '');
+  const cls = String(className || '');
+  if (/^true_/.test(id) || /\bmessage-out\b/.test(cls)) return 'saliente';
+  if (/^false_/.test(id) || /\bmessage-in\b/.test(cls)) return 'entrante';
+  return 'desconocida';
+}
+
+function formatMessagesText(messages) {
+  if (!Array.isArray(messages)) return '';
+  return messages.map((m) => {
+    const hora = m && m.hora ? `[${m.hora}] ` : '';
+    const de = m && m.de ? `${m.de}: ` : '';
+    return `${hora}${de}${String((m && m.texto) || '').replace(/\s+/g, ' ').trim()}`.trimEnd();
+  }).filter(l => l.trim()).join('\n');
+}
+
+function formatChatsText(chats) {
+  if (!Array.isArray(chats)) return '';
+  return chats.map((c) => {
+    const name = String((c && (c.name || c.id)) || '?');
+    const unread = c && c.noLeidos ? ` (${c.noLeidos} sin leer)` : '';
+    const fecha = c && c.fecha ? ` · ${c.fecha}` : '';
+    return `- ${name}${unread}${fecha}`;
+  }).join('\n');
+}
+
+function formatSearchText(result) {
+  if (!result || !Array.isArray(result.coincidencias)) return '';
+  const total = result.total != null ? result.total : result.coincidencias.length;
+  const head = `${total} coincidencia(s) para "${result.consulta || ''}":`;
+  const lines = result.coincidencias.map((h, i) => {
+    const t = String((h && h.texto) || '').replace(/\s+/g, ' ').trim();
+    const antes = h && h.antes ? `   …${String(h.antes).replace(/\s+/g, ' ').trim()}` : '';
+    const despues = h && h.despues ? `   ${String(h.despues).replace(/\s+/g, ' ').trim()}…` : '';
+    return [`${i + 1}. ${t}`, antes, despues].filter(Boolean).join('\n');
+  });
+  return [head, ...lines].join('\n');
+}
+
+// Enmascara secuencias de 6+ dígitos (con separadores) conservando los últimos 4.
+function maskDigits(text) {
+  return String(text == null ? '' : text).replace(/\d(?:[\s().-]?\d){5,}/g, (m) => {
+    const digits = m.replace(/\D/g, '');
+    return '*'.repeat(Math.max(0, digits.length - 4)) + digits.slice(-4);
+  });
+}
+
+// Copia de una entrada de auditoría con los campos sensibles enmascarados.
+function privateAuditEntry(entry) {
+  const out = { ...(entry || {}) };
+  for (const k of ['to', 'from', 'contact', 'text', 'caption', 'output', 'path']) {
+    if (typeof out[k] === 'string') out[k] = maskDigits(out[k]);
+  }
+  return out;
+}
+
+// ¿El entorno pide el modo --no-send (bloquear envíos reales)?
+function noSendBlocked(env = process.env) {
+  const v = String((env && env.WA_NO_SEND) || '').trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'yes' || v === 'on';
+}
+
+// CSV mínimo (RFC 4180).
+function csvEscape(value) {
+  const s = value == null ? '' : String(value);
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+function toCsv(rows, columns) {
+  const list = Array.isArray(rows) ? rows : [];
+  const cols = Array.isArray(columns) && columns.length ? columns : Object.keys(list[0] || {});
+  const lines = [cols.map(csvEscape).join(',')];
+  for (const row of list) lines.push(cols.map(c => csvEscape(row ? row[c] : '')).join(','));
+  return lines.join('\r\n');
+}
+
+// Marca de tiempo compacta para nombres de archivo: YYYYMMDD-HHMMSS.
+function timeStamp(now = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`;
+}
+
+// JSON.parse sin lanzar.
+function safeJson(text, fallback = null) {
+  try { return JSON.parse(String(text)); } catch { return fallback; }
+}
+
+module.exports = {
+  normalizeTo, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate, todayStamp,
+  resolveMedia, allowlistMatch,
+  escapeRegExp, labelPattern, mimeTypeFor, parseBrowseTabs, pickWaTab, parseMessageMeta,
+  messageDirection, formatMessagesText, formatChatsText, formatSearchText, maskDigits,
+  privateAuditEntry, noSendBlocked, csvEscape, toCsv, timeStamp, safeJson
+};

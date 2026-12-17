@@ -265,6 +265,11 @@ impl DateTime {
         {
             return None;
         }
+        // Acota el año para que la aritmética en milisegundos no desborde i64
+        // (con |año| <= 1e8 el peor caso queda holgado dentro del rango).
+        if !(-100_000_000..=100_000_000).contains(&year) {
+            return None;
+        }
         let days = days_from_civil(year, month, day);
         let time_str = match time_part {
             Some(t) if !t.is_empty() => t,
@@ -1454,5 +1459,25 @@ mod tests {
         assert_eq!(plan.rejected[0].reason, "sin foto");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        // #79: cualquier string es aceptado sin desmayar.
+        #[test]
+        fn prop_date_time_parse_no_panica(s in any::<String>()) {
+            let _ = DateTime::parse(&s);
+        }
+
+        // #79: si parsea, su ISO propio vuelve a parsear al mismo instante.
+        #[test]
+        fn prop_date_time_parse_iso_ida_y_vuelta(s in ".*") {
+            if let Some(dt) = DateTime::parse(&s) {
+                let iso = dt.to_iso_utc();
+                let back = DateTime::parse(&iso).expect("el ISO generado debe re-parsear");
+                prop_assert_eq!(back.ms, dt.ms, "iso: {}", iso);
+            }
+        }
     }
 }

@@ -1,0 +1,31 @@
+{
+    "##": [
+        "Plantilla de manifiesto Scoop para el .exe del motor Rust (whatsapp-mcp.exe).",
+        "IMPORTANTE: el canal de distribución oficial es npm/npx (@morakoku/whatsapp-mcp). Este manifiesto es solo para el motor Rust opcional de desarrollo local en Windows; no es la vía de instalación recomendada.",
+        "Antes de publicar: (1) que el asset exista en la release v<version>; (2) reemplaza <SHA256_DEL_EXE> por el hash real; (3) revisa el tag: Scoop checkver usa 'releases/latest' e ignora prereleases hasta que exista una versión estable.",
+        "Hash de referencia del build 0.1.0-beta (2026-12-16): CBA2623BEEBB09675A7ECA16F8C99AC324248A4C719FD4FF77DDC76E8DE19644",
+        "Instalación prevista: añadir este manifiesto a un bucket propio y 'scoop install whatsapp-mcp'."
+    ],
+    "version": "0.1.0-beta",
+    "description": "MCP para controlar WhatsApp en Windows desde agentes: lee chats y envía mensajes por la app de escritorio o WhatsApp Web en segundo plano.",
+    "homepage": "https://github.com/Morakoku/whatsapp-mcp",
+    "license": "MIT",
+    "notes": "El binario espera la raíz del repo (wa.ps1, wa-config.json, audit/) como cwd. Copia wa-config.example.json a wa-config.json y ajusta allowlist y límites antes de usarlo.",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/Morakoku/whatsapp-mcp/releases/download/v0.1.0-beta/whatsapp-mcp.exe",
+            "hash": "<SHA256_DEL_EXE>"
+        }
+    },
+    "bin": "whatsapp-mcp.exe",
+    "checkver": {
+        "github": "https://github.com/Morakoku/whatsapp-mcp"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/Morakoku/whatsapp-mcp/releases/download/v$version/whatsapp-mcp.exe"
+            }
+        }
+    }
+}

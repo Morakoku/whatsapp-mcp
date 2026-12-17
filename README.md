@@ -1,35 +1,46 @@
 # whatsapp-mcp · Beta 0.01
 
+[![CI](https://github.com/Morakoku/whatsapp-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Morakoku/whatsapp-mcp/actions/workflows/ci.yml)
+[![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
+[![Beta 0.01](https://img.shields.io/badge/versi%C3%B3n-0.1.0--beta-orange.svg)](CHANGELOG.md)
+[![Transporte: stdio](https://img.shields.io/badge/transporte-stdio-blue.svg)](#clientes)
+[![Windows: modo app](https://img.shields.io/badge/Windows-modo%20app-0078D6.svg)](#requisitos)
+[![Rust: motor opcional](https://img.shields.io/badge/Rust-motor%20opcional-CE422B.svg)](rust/README.md)
+
 <img src="assets/banner.svg" alt="whatsapp-mcp" width="100%">
 
-**Asistente MCP para controlar la app de WhatsApp de escritorio (Windows) ya vinculada en tu PC - sin QR, sin sesiones nuevas.**
+**Servidor MCP estándar (stdio) para WhatsApp: lee chats y envía mensajes desde cualquier agente (OpenCode, Claude Code/Desktop, Codex, Cursor…) usando la cuenta ya vinculada en tu PC - sin QR, sin sesiones nuevas.**
 
 > 🧪 **Beta 0.01** (`0.1.0-beta`): es una versión temprana. Se aceptan comentarios, reportes y personas que quieran ayudar a mejorarla. Ver [Contribuir](#contribuir).
 
-## Motores
+> 🎬 **GIF demostrativo: próximamente.** Mientras tanto, el guion de las escenas y cómo grabarlo están en [docs/DEMO.md](docs/DEMO.md).
 
-El motor vigente es **Rust** (`rust/`); la implementación JavaScript de la raíz queda como referencia/legado.
+## Motores y canales
+
+El **canal de distribución** es el servidor MCP estándar (stdio) del paquete npm: `mcp-server.js` + `lib.js` (Node.js 18+). Habla MCP normal, así que funciona igual en cualquier cliente (OpenCode, Claude Code/Desktop, Codex, Cursor…).
+
+El **motor Rust** (`rust/`) es un port completo y **opcional**, pensado para desarrollo local en Windows (binario único y más rápido). **No es el canal de distribución**: no se publica en npm.
 
 ```
 Canales
-  App de escritorio (UI Automation, roba foco)  ── wa_*     ── wa.ps1
-  WhatsApp Web en Edge (CDP, segundo plano)      ── waweb_*  ── CLI browse
+  App de escritorio (UI Automation, roba foco)  ── wa_*     ── wa.ps1   (requiere Windows)
+  WhatsApp Web en segundo plano (CDP)           ── waweb_*  ── CLI browse
 
 Motores
-  Rust  rust/  = motor en uso  (main.rs → mcp.rs → dispatch.rs → runners.rs)
-  JS    raíz   = referencia    (mcp-server.js → wa-toolkit.js)
+  JS    raíz   = servidor que se distribuye  (mcp-server.js → wa-toolkit.js)
+  Rust  rust/  = motor opcional de desarrollo (main.rs → mcp.rs → dispatch.rs → runners.rs)
 ```
 
 Detalle del port y de los módulos Rust: [rust/README.md](rust/README.md).
 
 ## Qué hace
 
-Expone WhatsApp como herramientas MCP para que cualquier agente (OpenCode, Claude Code, etc.) pueda leer chats y enviar mensajes, por dos canales:
+Expone WhatsApp como herramientas MCP para que cualquier agente (OpenCode, Claude Code/Desktop, Codex, Cursor, etc.) pueda leer chats y enviar mensajes, por dos canales:
 
 | Canal | Cómo | Roba foco? |
 |---|---|---|
-| **App de escritorio** (UI Automation) | Controla la app real de WhatsApp instalada en Windows | Sí, unos segundos |
-| **Navegador en segundo plano** (CDP) | Opera una pestaña propia de WhatsApp Web en Edge | No |
+| **App de escritorio** (UI Automation, solo Windows) | Controla la app real de WhatsApp instalada en Windows | Sí, unos segundos |
+| **Navegador en segundo plano** (CDP) | Opera una pestaña propia de WhatsApp Web en un navegador soportado | No |
 
 ## Herramientas
 
@@ -63,7 +74,98 @@ Expone WhatsApp como herramientas MCP para que cualquier agente (OpenCode, Claud
 
 **Prompts y recursos MCP:** el servidor también ofrece prompts (`resumir_chat`, `borrador_respuesta`, `reactivar_clientes`) y recursos con la documentación del repo. `wa_send_file` acepta archivos de hasta 100 MB y solo rutas absolutas (las UNC están bloqueadas).
 
-**Modo navegador:** `waweb_*` requiere el CLI `browse` instalado (`~/.local/bin/browse.exe`) y Edge conectado; si falta, las herramientas devuelven un error explicativo y el resto sigue funcionando.
+**Modo navegador:** `waweb_*` requiere el CLI `browse` instalado (`~/.local/bin/browse.exe`) y un navegador soportado conectado (Edge/Chrome); si falta, las herramientas devuelven un error explicativo y el resto sigue funcionando.
+
+## Clientes
+
+El servidor habla MCP estándar por **stdio**, así que el mismo comando sirve en cualquier cliente:
+
+```powershell
+npx -y @morakoku/whatsapp-mcp
+```
+
+Si el paquete aún no está publicado en npm, clona el repo y usa `node mcp-server.js` (misma configuración, cambiando `command`/`args`). Solo cambia **dónde** se declara el servidor en cada cliente:
+
+| Cliente | Archivo / comando |
+|---|---|
+| OpenCode | `opencode.json` |
+| Claude Code | `claude mcp add` o `.mcp.json` |
+| Claude Desktop | `claude_desktop_config.json` |
+| Codex | `~/.codex/config.toml` (TOML) |
+| Cursor | `~/.cursor/mcp.json` o `.cursor/mcp.json` |
+
+**OpenCode** (`opencode.json`):
+
+```json
+{
+  "mcp": {
+    "whatsapp-mcp": {
+      "type": "local",
+      "command": ["npx", "-y", "@morakoku/whatsapp-mcp"],
+      "enabled": true
+    }
+  }
+}
+```
+
+**Claude Code** (terminal):
+
+```powershell
+claude mcp add whatsapp-mcp -- npx -y @morakoku/whatsapp-mcp
+```
+
+o en `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "whatsapp-mcp": {
+      "command": "npx",
+      "args": ["-y", "@morakoku/whatsapp-mcp"]
+    }
+  }
+}
+```
+
+**Claude Desktop** (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "whatsapp-mcp": {
+      "command": "npx",
+      "args": ["-y", "@morakoku/whatsapp-mcp"]
+    }
+  }
+}
+```
+
+**Codex** (`~/.codex/config.toml`, en TOML):
+
+```toml
+[mcp_servers.whatsapp-mcp]
+command = "npx"
+args = ["-y", "@morakoku/whatsapp-mcp"]
+```
+
+**Cursor** (`.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "whatsapp-mcp": {
+      "command": "npx",
+      "args": ["-y", "@morakoku/whatsapp-mcp"]
+    }
+  }
+}
+```
+
+Notas:
+- Durante la beta el paquete se publica con el tag `beta`: si `latest` aún no existe, usa `@morakoku/whatsapp-mcp@beta` (`npx -y @morakoku/whatsapp-mcp@beta`).
+- En Windows, si `npx` no arranca desde el cliente, usa `cmd /c npx -y @morakoku/whatsapp-mcp` o la ruta completa a `npx.cmd`.
+- `wa-config.json` se lee del directorio de trabajo del servidor; si tu cliente permite `cwd`, apunta a la carpeta donde tengas tu configuración (y `audit/`).
+- Para usar el motor Rust opcional en desarrollo, registra el `.exe` con `cwd` = raíz del repo (ver [Instalación rápida](#instalación-rápida)).
 
 ## Configuración
 
@@ -77,17 +179,46 @@ Copia `wa-config.example.json` como `wa-config.json` (queda ignorado por git) pa
 
 ## Requisitos
 
-- Windows 10/11 con la app de WhatsApp de escritorio vinculada (modo app) y/o Edge conectado con WhatsApp Web (modo navegador).
-- **Motor Rust (en uso):** el `.exe` ya compilado (`rust\target\release\whatsapp-mcp.exe`) o el toolchain Rust 1.89+ para compilarlo.
-- **Motor JS (referencia):** Node.js 18+.
-- PowerShell 5.1+ (viene con Windows).
-- CLI `browse` para el canal navegador (`waweb_*`).
+- **Node.js 18+** para el servidor npm/npx (canal de distribución). Alternativa: el `.exe` del motor Rust opcional.
+- **Windows 10/11** para el modo app (UI Automation + PowerShell), con la app de WhatsApp de escritorio vinculada.
+- **Navegador soportado + CLI `browse`** para el modo navegador (`waweb_*`); puede usarse en Windows, macOS o Linux donde `browse` funcione.
+- PowerShell 5.1+ (viene con Windows; solo para el modo app).
+- **Rust 1.89+ solo si quieres compilar el motor opcional** (`rust/`).
 
 ## Instalación rápida
 
-**Motor Rust (recomendado):**
+**Opción A - npm/npx (canal de distribución):**
 
-1. Compila (o usa el binario ya compilado):
+```powershell
+npx -y @morakoku/whatsapp-mcp
+```
+
+Regístralo en tu cliente como se explica en [Clientes](#clientes). Si el paquete todavía no está publicado, usa la opción B.
+
+**Opción B - desde el repo:**
+
+```powershell
+git clone https://github.com/Morakoku/whatsapp-mcp.git
+cd whatsapp-mcp
+node mcp-server.js
+```
+
+Y en tu cliente (ejemplo con el formato `mcpServers` de Claude/Cursor):
+
+```json
+{
+  "mcpServers": {
+    "whatsapp-mcp": {
+      "command": "node",
+      "args": ["C:\\ruta\\al\\repo\\mcp-server.js"]
+    }
+  }
+}
+```
+
+**Motor Rust opcional (desarrollo local en Windows):**
+
+1. Compílalo (o usa el binario ya compilado):
    ```powershell
    cargo build --release --manifest-path rust/Cargo.toml
    ```
@@ -100,21 +231,7 @@ Copia `wa-config.example.json` como `wa-config.json` (queda ignorado por git) pa
    }
    ```
 
-**Motor JS (referencia/legado):**
-
-1. Clona el repo:
-   ```powershell
-   git clone https://github.com/Morakoku/whatsapp-mcp.git
-   cd whatsapp-mcp
-   ```
-2. Registra el MCP en tu cliente (ejemplo OpenCode, `opencode.json`):
-   ```json
-   "whatsapp-mcp": {
-     "type": "local",
-     "command": ["node", "C:\\ruta\\al\\repo\\mcp-server.js"]
-   }
-   ```
-3. Listo: tu agente ya tiene las herramientas `wa_*` / `waweb_*`.
+Listo: tu agente ya tiene las herramientas `wa_*` / `waweb_*`.
 
 ## Buenos usos
 
@@ -126,13 +243,15 @@ Copia `wa-config.example.json` como `wa-config.json` (queda ignorado por git) pa
 
 ## Cómo está hecho
 
+- `mcp-server.js` - **servidor MCP que se distribuye por npm** (stdio), con esquemas estrictos, anotaciones, validación, límite de frecuencia y bitácora.
+- `rust/` - **motor opcional de desarrollo** en Rust: port completo del servidor (JSON-RPC por stdio, las 14 herramientas, reglas de envío, idempotencia y auditoría). No se distribuye por npm. Ver [rust/README.md](rust/README.md).
 - `wa.ps1` - control de la app de escritorio por UI Automation (PowerShell).
-- `mcp-server.js` - servidor MCP (stdio) que expone las herramientas, con esquemas estrictos, anotaciones, validación, límite de frecuencia y bitácora.
 - `wa-toolkit.js` - utilidades para WhatsApp Web en el navegador (IndexedDB/DOM).
 - `lib.js` - utilidades puras (normalización, límites, códigos de error) con pruebas unitarias.
 - `campaign.js` - planificador de campañas de reactivación SOLO para clientes que ya escribieron (cooldown, opt-out, copy personalizado, ritmo humano). Ver [docs/CAMPANAS.md](docs/CAMPANAS.md).
 - `i18n.js` - etiquetas ES/EN de la interfaz de WhatsApp y detección de idioma.
 - `mcpb/`, `smithery.yaml`, `server.json` - empaquetado y publicación del MCP. Ver [docs/PUBLICACION.md](docs/PUBLICACION.md).
+- `docs/` - guías: publicación, campañas, demo en GIF, ideas de contribución, GitHub Pages, release y tutorial en video.
 - `tests/` - pruebas (`node --test tests/`).
 - Documentación técnica: [RESEARCH-WHATSAPP-WEB.md](RESEARCH-WHATSAPP-WEB.md) y [AUDIT-MCP-BEST-PRACTICES.md](AUDIT-MCP-BEST-PRACTICES.md).
 
@@ -140,7 +259,7 @@ Copia `wa-config.example.json` como `wa-config.json` (queda ignorado por git) pa
 
 - El envío de archivos por el CLI requiere que el diálogo nativo de archivos sea accesible; en algunos equipos no lo es (se usa el canal navegador u otra herramienta de escritorio).
 - La lectura de texto en el navegador se hace del DOM renderizado (el contenido de IndexedDB está cifrado por WhatsApp).
-- Es Windows-first.
+- La automatización de la app de escritorio (UI Automation) requiere Windows. El servidor MCP es estándar (stdio): el agente puede correr en otro sistema, y el modo navegador funciona donde haya un navegador soportado y el CLI `browse`.
 
 ## Solución de problemas
 
@@ -151,6 +270,18 @@ Copia `wa-config.example.json` como `wa-config.json` (queda ignorado por git) pa
 - **La ventana no recibe foco** - evita usar el mouse/teclado mientras el MCP opera la app (toma el control unos segundos).
 - **Un envío no aparece** - usa `wa_read_chat` para verificarlo o repite con `dryRun: true` para inspeccionar el texto.
 
+## Roadmap
+
+El tablero público es la página de issues: https://github.com/Morakoku/whatsapp-mcp/issues. Los pendientes principales, agrupados:
+
+- **Canal navegador:** envío de archivos por WhatsApp Web y descarga de media.
+- **App de escritorio:** búsqueda dentro de chats y paginación de historial.
+- **Compatibilidad:** i18n de la interfaz y uso del servidor en macOS/Linux (el modo app seguirá siendo Windows).
+- **Publicación:** paquete npm/npx como canal principal, `.mcpb`, GitHub Pages y video tutorial.
+- **Calidad y documentación:** fixtures de paridad JS↔Rust y GIF demo (mostrando `npx` en cualquier cliente).
+
+¿Quieres ayudar? Busca un «good first issue» (hay propuestas en [docs/IDEAS-CONTRIBUCION.md](docs/IDEAS-CONTRIBUCION.md)) o comenta en un issue.
+
 ## Contribuir
 
 ¡Bienvenidas ideas, comentarios y ayuda!
@@ -160,7 +291,7 @@ Copia `wa-config.example.json` como `wa-config.json` (queda ignorado por git) pa
 - 🤝 **Quieres ayudar**: comenta en un issue o manda un PR. Áreas abiertas: envío de archivos por navegador, búsqueda dentro de chats, más idiomas de interfaz, empaquetado como `.mcpb`/instalador, pruebas en otras versiones de WhatsApp.
 - 🔧 **Código**: mantén el estilo existente (CommonJS en Node, PowerShell 5.1), usa mensajes de error accionables y actualiza la documentación de la herramienta que toques.
 
-Ver [CONTRIBUTING.md](CONTRIBUTING.md) para el detalle.
+Ver [CONTRIBUTING.md](CONTRIBUTING.md) para el detalle y [CONTRIBUTORS.md](CONTRIBUTORS.md) para la lista de colaboradores.
 
 ## Licencia
 
