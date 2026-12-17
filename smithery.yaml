@@ -1,0 +1,39 @@
+# Configuración de Smithery para whatsapp-mcp (servidor local stdio).
+# Documentación: https://smithery.ai/docs
+startCommand:
+  type: stdio
+  functionId: start
+  configSchema:
+    type: object
+    properties:
+      allowlist:
+        type: array
+        items:
+          type: string
+        title: Lista blanca de contactos
+        description: >-
+          Contactos permitidos para enviar mensajes (teléfono o nombre tal como
+          aparece en WhatsApp). Vacío = todos los contactos permitidos.
+        default: []
+      cooldownDays:
+        type: number
+        title: Cooldown por contacto (días)
+        description: >-
+          Espera mínima entre envíos al mismo contacto. Equivale a
+          cooldownHoursPerContact en wa-config.json (días × 24).
+        default: 0.25
+        minimum: 0
+      dailyLimit:
+        type: integer
+        title: Límite diario por contacto
+        description: Máximo de envíos por contacto por día.
+        default: 30
+        minimum: 1
+    required: []
+  commandFunction: |-
+    // whatsapp-mcp lee su configuración de wa-config.json, junto a mcp-server.js;
+    // hoy no consume variables de entorno, así que este comando solo arranca el servidor.
+    (config) => ({
+      command: 'node',
+      args: ['mcp-server.js']
+    })
