@@ -8,7 +8,15 @@ Primera versión pública (Beta 0.01).
 - Modo app de escritorio (UI Automation): `wa_open_app`, `wa_list_chats`, `wa_search_chats`, `wa_open_chat`, `wa_read_chat`, `wa_send_text`, `wa_send_file`.
 - Modo navegador en segundo plano (CDP): `waweb_open`, `waweb_list_chats`, `waweb_read_chat`, `waweb_send_text`.
 - `wa_help` (tutorial) y `wa_status` (diagnóstico).
+- `wa_campaign_plan`: planificador de campañas de reactivación solo para clientes que ya escribieron (cooldown, opt-out, límite diario, horario, copy personalizado y foto por cliente).
 - Recursos MCP (documentación del repo) y prompts (`resumir_chat`, `borrador_respuesta`, `reactivar_clientes`).
+- `humanizer.js` (copy humano anti-bot) e `i18n.js` (etiquetas ES/EN).
+
+### Motor Rust
+- `rust/`: port de `util`, `humanizer` e `i18n` con pruebas.
+
+### Empaquetado
+- `mcpb/manifest.json`, `smithery.yaml`, `server.json` y `docs/PUBLICACION.md`.
 
 ### Seguridad
 - Confirmación obligatoria para envíos (`confirm: true` o `dryRun: true`).

@@ -140,9 +140,9 @@ node --test tests/campaign.test.js
 
 ---
 
-## 4. Integración con el MCP (herramienta futura `wa_campaign_plan`)
+## 4. Integración con el MCP (`wa_campaign_plan`, ya implementada)
 
-El servidor MCP ya tiene el prompt `reactivar_clientes`; el siguiente paso es una herramienta de solo lectura:
+El servidor MCP tiene el prompt `reactivar_clientes` y la herramienta de solo lectura `wa_campaign_plan`:
 
 ```json
 {
@@ -154,8 +154,9 @@ El servidor MCP ya tiene el prompt `reactivar_clientes`; el siguiente paso es un
     "properties": {
       "clients": { "type": "array", "items": { "type": "object" } },
       "template": { "type": "string" },
+      "variants": { "type": "array", "items": { "type": "string" } },
       "cooldownDays": { "type": "integer", "minimum": 0 },
-      "maxPerDay": { "type": "integer", "minimum": 0 },
+      "maxPerDay": { "type": "integer", "minimum": 1, "maximum": 100 },
       "quietHours": { "type": "object" },
       "minGapSeconds": { "type": "integer" },
       "maxGapSeconds": { "type": "integer" }
@@ -166,7 +167,9 @@ El servidor MCP ya tiene el prompt `reactivar_clientes`; el siguiente paso es un
 }
 ```
 
-Flujo previsto:
+> La herramienta lee el estado desde `audit/campaign-state.json` (no lo escribe): para persistir envíos/campañas se usa el CLI `campaign.js --state ... --save-state`.
+
+Flujo:
 
 1. El agente llama `wa_campaign_plan` con los clientes (por ejemplo, extraídos de `waweb_list_chats`/`wa_read_chat`).
 2. Revisa con el usuario la cola y el copy.
