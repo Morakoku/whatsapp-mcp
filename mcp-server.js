@@ -14,7 +14,7 @@ const readline = require('node:readline');
 
 const WA_PS1 = path.join(__dirname, 'wa.ps1');
 const AUDIT_DIR = path.join(__dirname, 'audit');
-const SERVER = { name: 'whatsapp-mcp', version: '0.2.0' };
+const SERVER = { name: 'whatsapp-mcp', version: '0.1.0-beta' };
 const MIN_SEND_INTERVAL_MS = 2000;
 let lastSendAt = 0;
 

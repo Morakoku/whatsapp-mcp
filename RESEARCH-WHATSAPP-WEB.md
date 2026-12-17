@@ -1,6 +1,6 @@
 # Fase 1 - WhatsApp Web: cómo funciona y cómo se controla
 
-Fecha: 2026-12-16 · Equipo: Windows, WhatsApp Web en Edge (misma sesión vinculada del PC, cuenta Business +57 323 603 6056).
+Fecha: 2026-12-16 · Equipo: Windows, WhatsApp Web en Edge (misma sesión vinculada del PC, cuenta Business del usuario).
 
 ## Cómo corre aquí
 
