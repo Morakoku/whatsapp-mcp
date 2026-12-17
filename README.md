@@ -24,7 +24,7 @@ O dentro del repo: `node mcp-server.js`.
 
 ## Seguridad
 
-`dryRun` para revisar, `confirm: true` para enviar de verdad, límites por contacto y registro en `audit/`. Las campañas solо van a clientes que ya te escribieron.
+`dryRun` para revisar, `confirm: true` para enviar de verdad, límites por contacto y registro en `audit/`. Las campañas solo van a clientes que ya te escribieron.
 
 ## Licencia
 
