@@ -95,7 +95,7 @@ Ver [CONTRIBUTING.md](CONTRIBUTING.md) para el detalle.
 
 ## Licencia
 
-[MIT](LICENSE) © 2026 CVELIZ
+[MIT](LICENSE) © Veyra Soluciones
 
 ---
 
