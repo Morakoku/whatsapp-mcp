@@ -21,12 +21,15 @@ Expone WhatsApp como herramientas MCP para que cualquier agente (OpenCode, Claud
 
 | Herramienta | Parámetros | Tipo |
 |---|---|---|
+| `wa_help` | — | Tutorial |
+| `wa_status` | — | Diagnóstico (app + navegador) |
 | `wa_open_app` | — | Abre la app |
-| `wa_list_chats` | — | Solo lectura |
+| `wa_list_chats` | `limit`, `offset` | Solo lectura |
+| `wa_search_chats` | `to` | Solo lectura |
 | `wa_open_chat` | `to` | Abre y verifica destinatario |
 | `wa_read_chat` | `to`, `last` (1-50) | Solo lectura |
-| `wa_send_text` | `to`, `text`, `dryRun` | Destructiva (envía) |
-| `wa_send_file` | `to`, `path`, `caption`, `dryRun` | Destructiva (envía) |
+| `wa_send_text` | `to`, `text`, `dryRun`, `confirm`, `idempotencyKey` | Destructiva (envía) |
+| `wa_send_file` | `to`, `path`, `caption`, `dryRun`, `confirm`, `idempotencyKey` | Destructiva (envía) |
 
 **Modo navegador (`waweb_*`, segundo plano):**
 
@@ -35,9 +38,19 @@ Expone WhatsApp como herramientas MCP para que cualquier agente (OpenCode, Claud
 | `waweb_open` | — | Abre/reutiliza la pestaña |
 | `waweb_list_chats` | — | Solo lectura |
 | `waweb_read_chat` | `to`, `last` (1-50) | Solo lectura |
-| `waweb_send_text` | `to`, `text`, `dryRun` | Destructiva (envía) |
+| `waweb_send_text` | `to`, `text`, `dryRun`, `confirm`, `idempotencyKey` | Destructiva (envía) |
 
-Además `wa_help` devuelve el tutorial de uso cuando se pida.
+**Seguridad de envío:** un envío real exige `confirm: true` (o `dryRun: true` para revisar sin enviar). Además hay cooldown por contacto, límite diario, espera mínima entre envíos, lista blanca opcional y bitácora en `audit/`.
+
+## Configuración
+
+Copia `wa-config.example.json` como `wa-config.json` (queda ignorado por git) para ajustar:
+
+- `allowlist`: contactos permitidos (vacía = todos)
+- `cooldownHoursPerContact` / `dailyLimitPerContact`: reglas anti-spam
+- `quietHours`: horario de silencio (opcional)
+- `timeouts`: límites de tiempo por herramienta
+- `audit`: tamaño y rotación de la bitácora
 
 ## Requisitos
 

@@ -1,99 +1,122 @@
 #!/usr/bin/env node
 // whatsapp-mcp - servidor MCP (stdio, JSON-RPC por líneas)
-// Envuelve wa.ps1 (UI Automation de la app de WhatsApp de escritorio) como herramientas MCP.
-// Siguiendo las guías de modelcontextprotocol.io (Tools) y "Writing effective tools for agents" (Anthropic):
-// - descripciones que dicen cuándo usar cada herramienta y qué devuelven
-// - inputSchema estricto (additionalProperties:false) y outputSchema con structuredContent
-// - annotations (readOnlyHint / destructiveHint / idempotentHint)
-// - errores de ejecución con isError y mensajes accionables; errores de protocolo solo para peticiones inválidas
-// - límite de frecuencia en envíos y bitácora de auditoría para acciones que mutan el mundo real
+// Asistente de WhatsApp para Windows: controla la app de escritorio (UI Automation) y
+// WhatsApp Web en segundo plano (CDP vía CLI de browse).
+// Guías: modelcontextprotocol.io (Tools) y "Writing effective tools for agents" (Anthropic).
 const { execFile } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const readline = require('node:readline');
+const { normalizeTo, clampInt, withCode, validFilePath, truncate } = require('./lib');
 
 const WA_PS1 = path.join(__dirname, 'wa.ps1');
 const AUDIT_DIR = path.join(__dirname, 'audit');
+const STATE_FILE = path.join(AUDIT_DIR, 'wa-state.json');
+const CONFIG_FILE = path.join(__dirname, 'wa-config.json');
 const SERVER = { name: 'whatsapp-mcp', version: '0.1.0-beta' };
-const MIN_SEND_INTERVAL_MS = 2000;
-let lastSendAt = 0;
 
-const INSTRUCTIONS =
-  '¡Hola! Soy whatsapp-mcp, tu asistente de WhatsApp en este PC (cuenta ya vinculada, sin QR). ' +
-  'Puedo leer chats y enviar mensajes por dos canales: ' +
-  '(1) modo app de escritorio: wa_open_app, wa_list_chats, wa_open_chat, wa_read_chat, wa_send_text, wa_send_file - controla la app real y toma el foco del escritorio unos segundos; ' +
-  '(2) modo navegador en segundo plano: waweb_open, waweb_list_chats, waweb_read_chat, waweb_send_text - no roba el foco si Edge está conectado. ' +
-  'Tutorial rápido: primero prepara el canal (wa_open_app o waweb_open); ' +
-  'luego oriéntate con wa_list_chats o waweb_list_chats; ' +
-  'para leer usa wa_read_chat (to, last); ' +
-  'para enviar usa wa_send_text con dryRun:true para verificar el texto y sin dryRun para enviarlo de verdad. ' +
-  'Consejos: pasa el contacto tal como aparece en WhatsApp ("@Ejemplo1011" o "3001112233"); ' +
-  'cada envío real queda en audit/whatsapp-mcp-audit.jsonl; hay un mínimo de 2 s entre envíos; ' +
-  'pide wa_help cuando quieras este tutorial de nuevo.';
+const DEFAULTS = {
+  allowlist: [],                 // vacía = permitir cualquier contacto
+  cooldownHoursPerContact: 6,     // espera mínima entre envíos al mismo contacto
+  dailyLimitPerContact: 30,      // máximo de envíos por contacto por día
+  minSendIntervalMs: 2000,       // espera mínima entre envíos consecutivos (global)
+  quietHours: { enabled: false, start: 20, end: 7 },
+  timeouts: { appMs: 180000, browseMs: 180000 },
+  audit: { maxBytes: 5242880, keepFiles: 3 }
+};
+
+function loadConfig() {
+  let raw = {};
+  try { raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch { }
+  return {
+    ...DEFAULTS, ...raw,
+    quietHours: { ...DEFAULTS.quietHours, ...(raw.quietHours || {}) },
+    timeouts: { ...DEFAULTS.timeouts, ...(raw.timeouts || {}) },
+    audit: { ...DEFAULTS.audit, ...(raw.audit || {}) }
+  };
+}
+const CONFIG = loadConfig();
+
+function loadState() {
+  try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch { return { contacts: {}, idem: {} }; }
+}
+const STATE = loadState();
+function saveState() {
+  try { fs.mkdirSync(AUDIT_DIR, { recursive: true }); fs.writeFileSync(STATE_FILE, JSON.stringify(STATE)); } catch { }
+}
 
 function audit(entry) {
   try {
     fs.mkdirSync(AUDIT_DIR, { recursive: true });
-    fs.appendFileSync(path.join(AUDIT_DIR, 'whatsapp-mcp-audit.jsonl'), JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n');
-  } catch { /* la auditoría nunca debe tumbar la herramienta */ }
+    const file = path.join(AUDIT_DIR, 'whatsapp-mcp-audit.jsonl');
+    try {
+      if (fs.statSync(file).size > CONFIG.audit.maxBytes) {
+        for (let i = CONFIG.audit.keepFiles; i > 1; i--) {
+          const from = `${file}.${i - 1}`, to = `${file}.${i}`;
+          if (fs.existsSync(from)) fs.renameSync(from, to);
+        }
+        fs.renameSync(file, file + '.1');
+      }
+    } catch { }
+    fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n');
+  } catch { }
 }
 
-function runWa(args) {
+// --- Procesos en vuelo (para cancelación) ---
+const inflight = new Map(); // requestId -> ChildProcess
+
+function execTracked(reqId, bin, args, opts) {
   return new Promise((resolve) => {
-    execFile('powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', WA_PS1, ...args],
-      { timeout: 180000, maxBuffer: 20 * 1024 * 1024, windowsHide: true },
-      (err, stdout, stderr) => {
-        const out = (stdout || '').trim();
-        const errOut = (stderr || '').trim();
-        if (err) resolve({ isError: true, text: (errOut || out || err.message).slice(0, 4000) });
-        else resolve({ isError: false, text: out || '(sin salida)' });
-      });
+    const child = execFile(bin, args, opts, (err, stdout, stderr) => {
+      if (reqId !== undefined) inflight.delete(reqId);
+      const out = (stdout || '').trim();
+      const errOut = (stderr || '').trim();
+      if (err) return resolve({ isError: true, text: (errOut || out || err.message).slice(0, 4000) });
+      resolve({ isError: false, text: out });
+    });
+    if (reqId !== undefined) inflight.set(reqId, child);
   });
 }
 
-// --- Modo navegador (segundo plano, sin robar foco) vía CLI de browse ---
+async function runWa(args, reqId) {
+  const r = await execTracked(reqId, 'powershell.exe',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', WA_PS1, ...args],
+    { timeout: CONFIG.timeouts.appMs, maxBuffer: 20 * 1024 * 1024, windowsHide: true });
+  return r.isError ? withCode(r) : { ...r, text: r.text || '(sin salida)' };
+}
+
+// --- Modo navegador (segundo plano) vía CLI de browse ---
 const BROWSE = path.join(process.env.USERPROFILE || 'C:\\Users\\edwin', '.local', 'bin', 'browse.exe');
 const WA_TAB = 'whatsapp-web';
 
-function runBrowse(args) {
-  return new Promise((resolve) => {
-    execFile(BROWSE, args,
-      { timeout: 180000, maxBuffer: 20 * 1024 * 1024, windowsHide: true },
-      (err, stdout, stderr) => {
-        const out = (stdout || '').trim();
-        const errOut = (stderr || '').trim();
-        if (err) return resolve({ isError: true, text: (errOut || out || err.message).slice(0, 4000) });
-        // El CLI imprime "tab: N ..." y luego "Console:" con lo que logueó el script
-        const idx = out.indexOf('Console:');
-        const text = idx >= 0 ? out.slice(idx + 'Console:'.length).trim() : out;
-        resolve({ isError: false, text: text || '(sin salida)' });
-      });
-  });
+async function runBrowse(args, reqId) {
+  const r = await execTracked(reqId, BROWSE, args,
+    { timeout: CONFIG.timeouts.browseMs, maxBuffer: 20 * 1024 * 1024, windowsHide: true });
+  if (r.isError) return withCode(r);
+  const idx = r.text.indexOf('Console:');
+  const text = idx >= 0 ? r.text.slice(idx + 'Console:'.length).trim() : r.text;
+  return { isError: false, text: text || '(sin salida)' };
 }
 
-async function ensureWaTab() {
-  return runBrowse(['tabs', 'new', '--id', WA_TAB, '--url', 'https://web.whatsapp.com', '--keep-open']);
+async function ensureWaTab(reqId) {
+  return runBrowse(['tabs', 'new', '--id', WA_TAB, '--url', 'https://web.whatsapp.com', '--keep-open'], reqId);
 }
 
-// Ejecuta un script Playwright en la pestaña de WhatsApp Web
-async function runWaWeb(script) {
-  const tab = await ensureWaTab();
+async function runWaWeb(script, reqId) {
+  const tab = await ensureWaTab(reqId);
   if (tab.isError) return tab;
-  return runBrowse(['execute', '--tab', WA_TAB, '--code', script]);
+  return runBrowse(['execute', '--tab', WA_TAB, '--code', script], reqId);
 }
 
 const jsOpenChat = (to) => `
 const to = ${JSON.stringify(to)};
 let search = page.locator('input[aria-label*="Buscar"], input[aria-label*="Search"]').first();
 if (!(await search.isVisible().catch(() => false))) {
-  // En ventana angosta con un chat abierto, el panel de lista no existe: recargar vuelve a la lista
   await page.reload({ waitUntil: 'domcontentloaded' });
   search = page.locator('input[aria-label*="Buscar"], input[aria-label*="Search"]').first();
 }
 await search.waitFor({ timeout: 30000 });
 await search.fill(to);
-// esperar a que el filtro de la lista se asiente
 await page.evaluate(() => new Promise(r => setTimeout(r, 700)));
 const found = await page.evaluate((to) => {
   const norm = (s) => (s || '').replace(/\\s/g, '').toLowerCase();
@@ -116,20 +139,107 @@ const ok = labelNorm.toLowerCase().includes(token.toLowerCase()) || (digitsTok.l
 if (!ok) throw new Error('El chat abierto no parece ser ' + to + ' (caja: ' + label + ')');
 `;
 
+// --- Reglas para envíos ---
+function checkContactPolicy(to) {
+  const contact = normalizeTo(to);
+  const digits = contact.replace(/\D/g, '');
+  if (CONFIG.allowlist.length) {
+    const allowed = CONFIG.allowlist.some(x => {
+      const nx = normalizeTo(x), nd = nx.replace(/\D/g, '');
+      return nx.toLowerCase() === contact.toLowerCase() || (nd.length >= 6 && digits.includes(nd));
+    });
+    if (!allowed) return { ok: false, error: `El contacto ${contact} no está en la lista blanca (wa-config.json → allowlist).` };
+  }
+  const rec = STATE.contacts[contact];
+  if (rec && rec.lastAt) {
+    const hours = (Date.now() - rec.lastAt) / 3600000;
+    if (hours < CONFIG.cooldownHoursPerContact) {
+      return { ok: false, error: `Cooldown activo para ${contact}: espera ${(CONFIG.cooldownHoursPerContact - hours).toFixed(1)} h más (o usa dryRun).` };
+    }
+  }
+  const today = new Date().toISOString().slice(0, 10);
+  if (rec && rec.day === today && rec.count >= CONFIG.dailyLimitPerContact) {
+    return { ok: false, error: `Límite diario alcanzado para ${contact} (${CONFIG.dailyLimitPerContact} mensajes hoy).` };
+  }
+  if (CONFIG.quietHours.enabled) {
+    const h = new Date().getHours();
+    const { start, end } = CONFIG.quietHours;
+    const inQuiet = start <= end ? (h >= start && h < end) : (h >= start || h < end);
+    if (inQuiet) return { ok: false, error: `Horario de silencio activo (${start}:00–${end}:00). Intenta más tarde.` };
+  }
+  return { ok: true, contact };
+}
+
+function registerSend(contact) {
+  const today = new Date().toISOString().slice(0, 10);
+  const rec = STATE.contacts[contact] || { lastAt: 0, day: '', count: 0 };
+  if (rec.day !== today) { rec.day = today; rec.count = 0; }
+  rec.lastAt = Date.now();
+  rec.count++;
+  STATE.contacts[contact] = rec;
+  saveState();
+}
+
+function idemLookup(key) {
+  if (!key) return null;
+  const e = STATE.idem[key];
+  if (e && Date.now() - e.ts < 24 * 3600 * 1000) return e;
+  return null;
+}
+function idemStore(key, result) {
+  if (!key) return;
+  STATE.idem[key] = { ts: Date.now(), isError: !!result.isError, text: truncate(result.text, 2000) };
+  const keys = Object.keys(STATE.idem);
+  if (keys.length > 500) delete STATE.idem[keys[0]];
+  saveState();
+}
+
+let lastSendAt = 0;
+async function throttleSend() {
+  const wait = CONFIG.minSendIntervalMs - (Date.now() - lastSendAt);
+  if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  lastSendAt = Date.now();
+}
+
+const INSTRUCTIONS =
+  '¡Hola! Soy whatsapp-mcp, tu asistente de WhatsApp en este PC (cuenta ya vinculada, sin QR). ' +
+  'Dos canales: (1) app de escritorio: wa_open_app, wa_list_chats, wa_search_chats, wa_open_chat, wa_read_chat, wa_send_text, wa_send_file (toma el foco unos segundos); ' +
+  '(2) navegador en segundo plano: waweb_open, waweb_list_chats, waweb_read_chat, waweb_send_text (no roba el foco si Edge está conectado). ' +
+  'También wa_status y wa_help. ' +
+  'Tutorial: prepara el canal (wa_open_app o waweb_open) → oriéntate (wa_list_chats / waweb_list_chats) → lee (wa_read_chat) → ' +
+  'envía con dryRun:true para revisar y luego confirm:true para enviar de verdad. ' +
+  'Cada envío real queda en audit/, hay cooldown por contacto y límite diario (wa-config.json).';
+
 const OUTPUT_SCHEMA = {
   type: 'object',
   properties: {
     ok: { type: 'boolean', description: 'true si el comando terminó sin error' },
-    output: { type: 'string', description: 'salida del comando en texto plano' }
+    output: { type: 'string', description: 'salida del comando en texto plano' },
+    code: { type: 'string', description: 'código de error estable (WA_*) cuando ok=false' }
   },
   required: ['ok', 'output']
+};
+
+const TO = { to: { type: 'string', description: 'Contacto o número, p.ej. "@contacto" o "+57 300 000 0000"' } };
+const SEND_EXTRA = {
+  dryRun: { type: 'boolean', description: 'Si es true, escribe el texto/adjunta el archivo y lo descarta sin enviar (recomendado primero)' },
+  confirm: { type: 'boolean', description: 'Debe ser true para enviar de verdad (o usa dryRun:true)' },
+  idempotencyKey: { type: 'string', description: 'Clave opcional para no duplicar un envío si el cliente reintenta la llamada' }
 };
 
 const TOOLS = [
   {
     name: 'wa_help',
     title: 'Ayuda / tutorial',
-    description: 'Devuelve el saludo, las capacidades y el tutorial de uso de este servidor WhatsApp MCP. Úsala cuando no sepas qué herramienta elegir.',
+    description: 'Devuelve el saludo, las capacidades y el tutorial de uso de este servidor WhatsApp MCP.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    outputSchema: OUTPUT_SCHEMA,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: 'wa_status',
+    title: 'Estado del asistente',
+    description: 'Reporta el estado de la app de WhatsApp (ventana/proceso) y del navegador conectado. Útil para diagnosticar antes de operar.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
@@ -145,23 +255,31 @@ const TOOLS = [
   {
     name: 'wa_list_chats',
     title: 'Listar chats',
-    description: 'Lista los chats de WhatsApp (nombre, último mensaje y hora, tal como los muestra la app). Solo lectura; úsala para orientarte antes de abrir un chat.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description: 'Lista los chats de WhatsApp (nombre, último mensaje y hora). Solo lectura; admite paginación con limit/offset.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Máximo de chats a devolver (default 40)' },
+        offset: { type: 'integer', minimum: 0, description: 'Cuántos chats saltar (default 0)' }
+      },
+      additionalProperties: false
+    },
+    outputSchema: OUTPUT_SCHEMA,
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
+  },
+  {
+    name: 'wa_search_chats',
+    title: 'Buscar chats',
+    description: 'Filtra la lista de chats por texto (nombre, número o contenido) y devuelve las coincidencias. Solo lectura.',
+    inputSchema: { type: 'object', properties: { ...TO }, required: ['to'], additionalProperties: false },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
   },
   {
     name: 'wa_open_chat',
     title: 'Abrir chat',
-    description: 'Abre el chat de un contacto o número en WhatsApp y verifica que sea el destinatario correcto. Usa el nombre tal como aparece en WhatsApp, p.ej. "@Ejemplo1011" o "3001112233".',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        to: { type: 'string', description: 'Contacto o número de teléfono, p.ej. "@Ejemplo1011" o "3001112233"' }
-      },
-      required: ['to'],
-      additionalProperties: false
-    },
+    description: 'Abre el chat de un contacto o número en WhatsApp y verifica que sea el destinatario correcto.',
+    inputSchema: { type: 'object', properties: { ...TO }, required: ['to'], additionalProperties: false },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
   },
@@ -171,12 +289,8 @@ const TOOLS = [
     description: 'Abre un chat y devuelve sus últimos mensajes visibles con hora y estado de entrega. Solo lectura.',
     inputSchema: {
       type: 'object',
-      properties: {
-        to: { type: 'string', description: 'Contacto o número del chat' },
-        last: { type: 'integer', minimum: 1, maximum: 50, description: 'Cuántos mensajes devolver (default 12, máximo 50)' }
-      },
-      required: ['to'],
-      additionalProperties: false
+      properties: { ...TO, last: { type: 'integer', minimum: 1, maximum: 50, description: 'Cuántos mensajes devolver (default 12, máximo 50)' } },
+      required: ['to'], additionalProperties: false
     },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
@@ -184,34 +298,22 @@ const TOOLS = [
   {
     name: 'wa_send_text',
     title: 'Enviar mensaje',
-    description: 'Envía un mensaje de texto en un chat de WhatsApp. Acción real e irreversible: usa dryRun:true para escribir el texto sin enviarlo y verificarlo antes.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        to: { type: 'string', description: 'Contacto o número destinatario' },
-        text: { type: 'string', description: 'Texto a enviar' },
-        dryRun: { type: 'boolean', description: 'Si es true, escribe el texto en la caja y lo borra sin enviar (default false)' }
-      },
-      required: ['to', 'text'],
-      additionalProperties: false
-    },
+    description: 'Envía un mensaje de texto en un chat de WhatsApp. Acción real e irreversible: primero dryRun:true para revisar; para enviar pasa confirm:true.',
+    inputSchema: { type: 'object', properties: { ...TO, text: { type: 'string', description: 'Texto a enviar' }, ...SEND_EXTRA }, required: ['to', 'text'], additionalProperties: false },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
   },
   {
     name: 'wa_send_file',
     title: 'Enviar archivo',
-    description: 'Envía un archivo (PDF, imagen, etc.) por WhatsApp con pie de mensaje opcional. Acción real e irreversible; dryRun:true adjunta y descarta sin enviar.',
+    description: 'Envía un archivo (PDF, imagen, etc.) con pie de mensaje opcional. Acción real e irreversible: dryRun primero; para enviar pasa confirm:true.',
     inputSchema: {
       type: 'object',
       properties: {
-        to: { type: 'string', description: 'Contacto o número destinatario' },
-        path: { type: 'string', description: 'Ruta absoluta del archivo en este PC' },
-        caption: { type: 'string', description: 'Pie de mensaje opcional' },
-        dryRun: { type: 'boolean', description: 'Si es true, adjunta y descarta sin enviar (default false)' }
+        ...TO, path: { type: 'string', description: 'Ruta absoluta del archivo en este PC' },
+        caption: { type: 'string', description: 'Pie de mensaje opcional' }, ...SEND_EXTRA
       },
-      required: ['to', 'path'],
-      additionalProperties: false
+      required: ['to', 'path'], additionalProperties: false
     },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
@@ -227,7 +329,7 @@ const TOOLS = [
   {
     name: 'waweb_list_chats',
     title: 'Listar chats (navegador)',
-    description: 'Lista chats recientes leyendo la base local de WhatsApp Web en la pestaña (funciona en segundo plano, sin robar el foco). Solo lectura.',
+    description: 'Lista chats recientes leyendo la base local de WhatsApp Web en la pestaña (funciona en segundo plano). Solo lectura.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
@@ -235,15 +337,11 @@ const TOOLS = [
   {
     name: 'waweb_read_chat',
     title: 'Leer chat (navegador)',
-    description: 'Abre un chat en la pestaña de WhatsApp Web y devuelve sus últimos mensajes renderizados con fecha y autor. Funciona en segundo plano. Solo lectura.',
+    description: 'Abre un chat en la pestaña de WhatsApp Web y devuelve sus últimos mensajes renderizados. Funciona en segundo plano. Solo lectura.',
     inputSchema: {
       type: 'object',
-      properties: {
-        to: { type: 'string', description: 'Contacto o número del chat, p.ej. "@Ejemplo1011" o "3001112233"' },
-        last: { type: 'integer', minimum: 1, maximum: 50, description: 'Cuántos mensajes devolver (default 12, máximo 50)' }
-      },
-      required: ['to'],
-      additionalProperties: false
+      properties: { ...TO, last: { type: 'integer', minimum: 1, maximum: 50, description: 'Cuántos mensajes devolver (default 12, máximo 50)' } },
+      required: ['to'], additionalProperties: false
     },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
@@ -251,19 +349,28 @@ const TOOLS = [
   {
     name: 'waweb_send_text',
     title: 'Enviar mensaje (navegador)',
-    description: 'Envía un mensaje de texto desde la pestaña de WhatsApp Web en segundo plano (no roba el foco). Acción real e irreversible: usa dryRun:true para escribir y borrar sin enviar.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        to: { type: 'string', description: 'Contacto o número destinatario' },
-        text: { type: 'string', description: 'Texto a enviar' },
-        dryRun: { type: 'boolean', description: 'Si es true, escribe el texto y lo borra sin enviar (default false)' }
-      },
-      required: ['to', 'text'],
-      additionalProperties: false
-    },
+    description: 'Envía un mensaje desde la pestaña de WhatsApp Web en segundo plano (no roba el foco). dryRun primero; confirm:true para enviar.',
+    inputSchema: { type: 'object', properties: { ...TO, text: { type: 'string', description: 'Texto a enviar' }, ...SEND_EXTRA }, required: ['to', 'text'], additionalProperties: false },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
+  }
+];
+
+const PROMPTS = [
+  {
+    name: 'resumir_chat',
+    description: 'Resume los últimos mensajes de un chat de WhatsApp.',
+    arguments: [{ name: 'to', description: 'Contacto o número', required: true }, { name: 'last', description: 'Cuántos mensajes (default 20)', required: false }]
+  },
+  {
+    name: 'borrador_respuesta',
+    description: 'Lee un chat y prepara un borrador de respuesta (sin enviarlo).',
+    arguments: [{ name: 'to', description: 'Contacto o número', required: true }, { name: 'tono', description: 'Tono deseado (formal, cercano...)', required: false }]
+  },
+  {
+    name: 'reactivar_clientes',
+    description: 'Planifica un mensaje de reactivación SOLO para clientes que ya escribieron antes (nada de números nuevos), con cooldown y copy personalizado.',
+    arguments: [{ name: 'clientes', description: 'Lista de clientes (nombre y último tema) en texto o CSV', required: false }]
   }
 ];
 
@@ -271,42 +378,72 @@ function invalid(message) {
   return { isError: true, text: message };
 }
 
-async function dispatch(name, a = {}) {
-  const tool = TOOLS.find(t => t.name === name);
-  if (!tool) return { unknown: true };
+function requireStr(a, field, hint) {
+  const v = a[field];
+  if (typeof v !== 'string' || !v.trim()) return invalid(`Falta el parámetro "${field}" (string no vacío). ${hint}`);
+  return null;
+}
 
-  const needStr = (field, hint) => {
-    const v = a[field];
-    if (typeof v !== 'string' || !v.trim()) return invalid(`Falta el parámetro "${field}" (string no vacío). ${hint}`);
-    return null;
-  };
-
-  if (['wa_open_chat', 'wa_read_chat', 'wa_send_text', 'wa_send_file', 'waweb_read_chat', 'waweb_send_text'].includes(name)) {
-    const e = needStr('to', 'Ejemplo: {"to": "@Ejemplo1011"} o {"to": "3001112233"}.');
-    if (e) return e;
+function sendGate(a) {
+  // Confirmación obligatoria: dryRun o confirm:true
+  if (a.dryRun !== true && a.confirm !== true) {
+    return invalid('Envío bloqueado: pasa dryRun:true para revisar sin enviar, o confirm:true para enviar de verdad.');
   }
-  if (name === 'wa_send_text') {
-    const e = needStr('text', 'Ejemplo: {"to": "3001112233", "text": "Hola"}');
+  const idem = idemLookup(a.idempotencyKey);
+  if (idem) return { cached: true, isError: !!idem.isError, text: `[WA_IDEMPOTENT] Resultado previo para idempotencyKey "${a.idempotencyKey}": ${idem.text}` };
+  return null;
+}
+
+async function dispatch(name, a = {}, reqId) {
+  if (!TOOLS.find(t => t.name === name)) return { unknown: true };
+
+  if (['wa_open_chat', 'wa_read_chat', 'wa_send_text', 'wa_send_file', 'wa_search_chats', 'waweb_read_chat', 'waweb_send_text'].includes(name)) {
+    const e = requireStr(a, 'to', 'Ejemplo: {"to": "@contacto"} o {"to": "3000000000"}.');
+    if (e) return e;
+    a.to = normalizeTo(a.to);
+  }
+  if (name === 'wa_send_text' || name === 'waweb_send_text') {
+    const e = requireStr(a, 'text', 'Ejemplo: {"to": "3000000000", "text": "Hola", "dryRun": true}');
     if (e) return e;
   }
   if (name === 'wa_send_file') {
-    const e = needStr('path', 'Debe ser una ruta absoluta existente, p.ej. "C:\\\\Users\\\\edwin\\\\Documents\\\\doc.pdf".');
+    const e = requireStr(a, 'path', 'Debe ser una ruta absoluta existente.');
     if (e) return e;
-    if (!fs.existsSync(a.path)) return invalid(`No existe el archivo: ${a.path}. Verifica la ruta (debe ser absoluta, en este PC).`);
+    const v = validFilePath(a.path);
+    if (!v.ok) return invalid(v.error);
+  }
+
+  const isSend = name === 'wa_send_text' || name === 'wa_send_file' || name === 'waweb_send_text';
+  const realSend = isSend && a.dryRun !== true;
+  if (isSend) {
+    const gate = sendGate(a);
+    if (gate && gate.cached) return gate;
+    if (gate) return gate;
+  }
+  if (realSend) {
+    const pol = checkContactPolicy(a.to);
+    if (!pol.ok) return invalid(pol.error);
   }
 
   let args;
   let wawebRun = null;
   switch (name) {
     case 'wa_help': return { isError: false, text: INSTRUCTIONS };
+    case 'wa_status': {
+      const app = await runWa(['status'], reqId);
+      const br = await runBrowse(['status', '--json'], reqId);
+      return { isError: false, text: truncate('APP: ' + app.text + '\nBROWSER: ' + br.text, 2500) };
+    }
     case 'wa_open_app': args = ['openapp']; break;
-    case 'wa_list_chats': args = ['chats']; break;
-    case 'wa_open_chat': args = ['open', '-To', a.to]; break;
-    case 'wa_read_chat': {
-      const n = Math.min(50, Math.max(1, Number.isInteger(a.last) ? a.last : 12));
-      args = ['read', '-To', a.to, '-Last', String(n)];
+    case 'wa_list_chats': {
+      const limit = clampInt(a.limit, { min: 1, max: 100, def: 40 });
+      const offset = Math.max(0, Number.isInteger(a.offset) ? a.offset : 0);
+      args = ['chats', '-Limit', String(limit), '-Offset', String(offset)];
       break;
     }
+    case 'wa_search_chats': args = ['search', '-To', a.to]; break;
+    case 'wa_open_chat': args = ['open', '-To', a.to]; break;
+    case 'wa_read_chat': args = ['read', '-To', a.to, '-Last', String(clampInt(a.last, { min: 1, max: 50, def: 12 }))]; break;
     case 'wa_send_text':
       args = ['send', '-To', a.to, '-Text', a.text];
       if (a.dryRun === true) args.push('-DryRun');
@@ -316,7 +453,7 @@ async function dispatch(name, a = {}) {
       if (a.dryRun === true) args.push('-DryRun');
       break;
     case 'waweb_open': {
-      const tab = await ensureWaTab();
+      const tab = await ensureWaTab(reqId);
       return tab.isError ? tab : { isError: false, text: 'Pestaña de WhatsApp Web lista.' };
     }
     case 'waweb_list_chats':
@@ -331,10 +468,10 @@ const res = await page.evaluate(async () => {
     .map(c => ({ id: c.id, name: c.name || null, fecha: new Date((c.t || 0) * 1000).toISOString(), noLeidos: c.unreadCount || 0 }));
 });
 console.log(JSON.stringify(res, null, 1));
-`);
+`, reqId);
       break;
     case 'waweb_read_chat': {
-      const n = Math.min(50, Math.max(1, Number.isInteger(a.last) ? a.last : 12));
+      const n = clampInt(a.last, { min: 1, max: 50, def: 12 });
       wawebRun = runWaWeb(jsOpenChat(a.to) + `
 if (page.waitForTimeout) { await page.waitForTimeout(900); } else { await page.evaluate(() => new Promise(r => setTimeout(r, 900))); }
 const msgs = await page.evaluate((n) => {
@@ -342,36 +479,90 @@ const msgs = await page.evaluate((n) => {
   return els.map(e => ({ pre: e.getAttribute('data-pre-plain-text') || '', texto: (e.innerText || '').replace(/\\n+/g, ' ').trim().slice(0, 500) })).slice(-n);
 }, ${n});
 console.log(JSON.stringify(msgs, null, 1));
-`);
+`, reqId);
       break;
     }
     case 'waweb_send_text': {
       const dry = a.dryRun === true;
+      const text = JSON.stringify(a.text);
       const finalStep = dry
         ? "await page.keyboard.press('Control+A'); await page.keyboard.press('Backspace'); console.log('DryRun: no enviado.');"
-        : "await page.keyboard.press('Enter'); console.log('Mensaje enviado a ' + " + JSON.stringify(a.to) + ");";
+        : `await page.keyboard.press('Enter');
+await page.evaluate(() => new Promise(r => setTimeout(r, 900)));
+const verified = await page.evaluate((t) => (document.querySelector('#main')?.innerText || '').includes(t), ${text});
+if (!verified) throw new Error('Enviado pero no se pudo verificar el mensaje en pantalla');
+console.log('Mensaje enviado y verificado a ' + ${JSON.stringify(a.to)});`;
       wawebRun = runWaWeb(jsOpenChat(a.to) + `
 const compose = page.locator('footer [contenteditable="true"], footer [role="textbox"]').first();
 await compose.click();
-await page.keyboard.type(${JSON.stringify(a.text)});
+await page.keyboard.type(${text});
 ${finalStep}
-`);
+`, reqId);
       break;
     }
   }
 
-  const mutating = (name === 'wa_send_text' || name === 'wa_send_file' || name === 'waweb_send_text') && a.dryRun !== true;
-  if (mutating) {
-    const wait = MIN_SEND_INTERVAL_MS - (Date.now() - lastSendAt);
-    if (wait > 0) await new Promise(r => setTimeout(r, wait));
-    lastSendAt = Date.now();
+  if (realSend) await throttleSend();
+
+  let res = wawebRun ? await wawebRun : await runWa(args, reqId);
+
+  // Verificación post-envío en modo app: releer el chat y comprobar el texto
+  if (!res.isError && name === 'wa_send_text' && a.dryRun !== true) {
+    const chk = await runWa(['read', '-To', a.to, '-Last', '3'], reqId);
+    const needle = a.text.slice(0, 30);
+    if (!chk.isError && !chk.text.includes(needle)) {
+      res = { isError: true, text: `[WA_UNVERIFIED] Se pulsó enviar pero el mensaje no aparece en el chat: ${truncate(res.text, 300)}` };
+    } else {
+      res = { ...res, text: res.text + ' (verificado en el chat)' };
+    }
   }
 
-  const res = wawebRun ? await wawebRun : await runWa(args);
-  if (mutating || a.dryRun === true) {
-    audit({ tool: name, args: { to: a.to, path: a.path, caption: a.caption, dryRun: a.dryRun === true, text: typeof a.text === 'string' ? a.text.slice(0, 500) : undefined }, isError: !!res.isError, output: res.text.slice(0, 500) });
+  if (realSend && !res.isError) registerSend(a.to);
+  if (isSend) {
+    idemStore(a.idempotencyKey, res);
+    audit({
+      tool: name, to: a.to, path: a.path, caption: a.caption, dryRun: a.dryRun === true,
+      text: typeof a.text === 'string' ? truncate(a.text, 500) : undefined,
+      isError: !!res.isError, output: truncate(res.text, 500), code: res.code
+    });
   }
   return res;
+}
+
+// --- Recursos: documentos del repo ---
+function listDocs() {
+  const docs = [];
+  const root = __dirname;
+  for (const f of ['README.md', 'CONTRIBUTING.md', 'RESEARCH-WHATSAPP-WEB.md', 'AUDIT-MCP-BEST-PRACTICES.md', 'LICENSE']) {
+    const p = path.join(root, f);
+    if (fs.existsSync(p)) docs.push({ uri: 'file:///' + p.replace(/\\/g, '/'), name: f, mimeType: f === 'LICENSE' ? 'text/plain' : 'text/markdown' });
+  }
+  const docsDir = path.join(root, 'docs');
+  try {
+    for (const f of fs.readdirSync(docsDir)) {
+      if (!f.endsWith('.md')) continue;
+      const p = path.join(docsDir, f);
+      docs.push({ uri: 'file:///' + p.replace(/\\/g, '/'), name: 'docs/' + f, mimeType: 'text/markdown' });
+    }
+  } catch { }
+  return docs;
+}
+
+function promptMessages(name, args = {}) {
+  const to = args.to || '<contacto>';
+  if (name === 'resumir_chat') {
+    const last = clampInt(args.last, { min: 1, max: 50, def: 20 });
+    return [{ role: 'user', content: { type: 'text', text: `Lee el chat de ${to} con wa_read_chat (to: ${JSON.stringify(to)}, last: ${last}) y hazme un resumen: quién escribió, qué piden, pendientes y fecha de lo último. No envíes nada.` } }];
+  }
+  if (name === 'borrador_respuesta') {
+    const tono = args.tono || 'cercano y profesional';
+    return [{ role: 'user', content: { type: 'text', text: `Lee el chat de ${to} con wa_read_chat, redacta un borrador de respuesta en tono ${tono} y muéstramelo. NO lo envíes; si quiero enviarlo te lo pediré después con wa_send_text (dryRun primero).` } }];
+  }
+  if (name === 'reactivar_clientes') {
+    const clientes = args.clientes || '<pega aquí tu lista de clientes con nombre y último tema>';
+    return [{ role: 'user', content: { type: 'text', text: `Diseña un mensaje de reactivación personalizado por cliente SOLO para clientes que ya han escrito antes (nada de números nuevos: sería spam). Reglas: copy personalizado con nombre y último tema, tono humano, un solo mensaje corto, sin enlaces innecesarios, horario laboral, cooldown entre mensajes y máximo 1 por cliente. Clientes: ${clientes}. Entrégame: mensaje por cliente + orden de envío con esperas. NO envíes nada todavía.` } }];
+  }
+  return null;
 }
 
 function respond(msg, result) {
@@ -388,16 +579,25 @@ rl.on('line', async (line) => {
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
   const { method, params } = msg;
+  const reqId = msg.id;
 
   if (method === 'initialize') {
     respond(msg, {
       protocolVersion: (params && params.protocolVersion) || '2024-11-05',
-      capabilities: { tools: { listChanged: false } },
+      capabilities: {
+        tools: { listChanged: false },
+        resources: { listChanged: false, subscribe: false },
+        prompts: { listChanged: false }
+      },
       serverInfo: SERVER,
       instructions: INSTRUCTIONS
     });
   } else if (method === 'notifications/initialized' || method === 'initialized') {
     // notificación: sin respuesta
+  } else if (method === 'notifications/cancelled') {
+    const rid = params && params.requestId;
+    const child = inflight.get(rid);
+    if (child) { try { child.kill(); } catch { } inflight.delete(rid); }
   } else if (method === 'ping') {
     respond(msg, {});
   } else if (method === 'tools/list') {
@@ -407,20 +607,39 @@ rl.on('line', async (line) => {
     const args = (params && params.arguments) || {};
     pending++;
     try {
-      const res = await dispatch(name, args);
+      const res = await dispatch(name, args, reqId);
       if (res && res.unknown) {
         fail(msg, -32602, 'Herramienta desconocida: ' + name);
       } else {
-        respond(msg, {
+        const out = {
           content: [{ type: 'text', text: res.text }],
-          structuredContent: { ok: !res.isError, output: res.text },
+          structuredContent: { ok: !res.isError, output: res.text, ...(res.code ? { code: res.code } : {}) },
           isError: !!res.isError
-        });
+        };
+        respond(msg, out);
       }
     } catch (e) {
       respond(msg, { content: [{ type: 'text', text: 'Error interno: ' + e.message }], isError: true });
     } finally { pending--; }
-  } else if (msg.id !== undefined) {
+  } else if (method === 'resources/list') {
+    respond(msg, { resources: listDocs() });
+  } else if (method === 'resources/read') {
+    const uri = params && params.uri;
+    try {
+      const p = decodeURIComponent(String(uri || '').replace(/^file:\/\/\//, '')).replace(/\//g, path.sep);
+      const text = fs.readFileSync(p, 'utf8');
+      respond(msg, { contents: [{ uri, mimeType: p.endsWith('.md') ? 'text/markdown' : 'text/plain', text }] });
+    } catch (e) {
+      fail(msg, -32602, 'Recurso no legible: ' + (params && params.uri));
+    }
+  } else if (method === 'prompts/list') {
+    respond(msg, { prompts: PROMPTS });
+  } else if (method === 'prompts/get') {
+    const name = params && params.name;
+    const msgs = promptMessages(name, (params && params.arguments) || {});
+    if (!msgs) fail(msg, -32602, 'Prompt desconocido: ' + name);
+    else respond(msg, { description: (PROMPTS.find(p => p.name === name) || {}).description, messages: msgs });
+  } else if (reqId !== undefined) {
     fail(msg, -32601, 'Método no soportado: ' + method);
   }
 });
