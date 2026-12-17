@@ -1,0 +1,46 @@
+name: "🐞 Bug"
+description: Reportar algo que no funciona
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "Gracias por reportar. No incluyas números de teléfono, mensajes privados ni capturas con datos de clientes."
+  - type: dropdown
+    id: modo
+    attributes:
+      label: Modo
+      options:
+        - App de escritorio (wa_*)
+        - Navegador en segundo plano (waweb_*)
+        - CLI wa.ps1
+        - Instalación / configuración
+        - Otro
+    validations:
+      required: true
+  - type: textarea
+    id: que-paso
+    attributes:
+      label: ¿Qué pasó?
+      description: Describe el error, con la herramienta y los parámetros usados.
+      placeholder: "Ej.: wa_send_text con dryRun devolvió «No se encontró la caja de mensaje»..."
+    validations:
+      required: true
+  - type: textarea
+    id: esperado
+    attributes:
+      label: ¿Qué esperabas?
+    validations:
+      required: true
+  - type: input
+    id: entorno
+    attributes:
+      label: Entorno
+      placeholder: "Windows 11 · WhatsApp Desktop 2.x · Node 20 · whatsapp-mcp 0.1.0-beta"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Salida / logs relevantes
+      render: text

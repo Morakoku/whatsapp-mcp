@@ -1,0 +1,25 @@
+name: "💡 Idea / mejora"
+description: Proponer una función o un caso de uso
+title: "[idea] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: caso
+    attributes:
+      label: Tu caso de uso
+      description: ¿Qué quieres lograr? ¿Para qué? (contexto real ayuda a priorizar)
+    validations:
+      required: true
+  - type: textarea
+    id: propuesta
+    attributes:
+      label: Propuesta
+      description: Cómo imaginas la herramienta o el cambio (parámetros, salida esperada...)
+  - type: dropdown
+    id: ayudar
+    attributes:
+      label: ¿Quieres ayudar a implementarlo?
+      options:
+        - "Sí, puedo probarlo"
+        - "Sí, puedo escribir código"
+        - "Solo doy la idea"
