@@ -1,0 +1,300 @@
+//! util - utilidades puras del motor (equivalente a `lib.js`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Normaliza un destinatario: recorta, colapsa espacios y compacta números.
+pub fn normalize_to(input: &str) -> String {
+    let t = input.trim().split_whitespace().collect::<Vec<_>>().join(" ");
+    if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '+' || c == ' ' || c == '-') {
+        return t.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
+    }
+    t
+}
+
+/// Entero acotado con valor por defecto.
+pub fn clamp_int(value: Option<i64>, min: i64, max: i64, def: i64) -> i64 {
+    match value {
+        Some(v) => v.clamp(min, max),
+        None => def,
+    }
+}
+
+/// Código de error estable a partir del texto de un fallo.
+pub fn error_code_for(text: &str) -> &'static str {
+    let t = text.to_lowercase();
+    if t.contains("ventana de whatsapp no encontrada") || t.contains("no se pudo abrir la app") {
+        "WA_APP_NOT_OPEN"
+    } else if t.contains("no parece ser") {
+        "WA_CHAT_MISMATCH"
+    } else if t.contains("no se encontró el chat") || t.contains("no se encontro el chat") {
+        "WA_CHAT_NOT_FOUND"
+    } else if t.contains("no se encontró el buscador") {
+        "WA_SEARCH_NOT_FOUND"
+    } else if t.contains("no se encontró la caja de mensaje") {
+        "WA_COMPOSE_NOT_FOUND"
+    } else if t.contains("no existe el archivo") || t.contains("no es un archivo") {
+        "WA_FILE_NOT_FOUND"
+    } else if t.contains("timeout") || t.contains("timed out") {
+        "WA_TIMEOUT"
+    } else if t.contains("isn't connected") || t.contains("is not connected") || t.contains("no está conectado") {
+        "WA_BROWSER_NOT_CONNECTED"
+    } else if t.contains("falta el parámetro") {
+        "WA_PARAM_MISSING"
+    } else if t.contains("espera") || t.contains("rate") || t.contains("demasiados") {
+        "WA_RATE_LIMITED"
+    } else {
+        "WA_ERROR"
+    }
+}
+
+/// Añade el código estable al texto de error (idempotente).
+pub fn with_code(text: &str) -> (String, &'static str) {
+    let code = error_code_for(text);
+    let prefix = format!("[{}]", code);
+    if text.starts_with(&prefix) {
+        (text.to_string(), code)
+    } else {
+        (format!("{} {}", prefix, text), code)
+    }
+}
+
+/// Valida la ruta de un archivo a enviar.
+pub fn valid_file_path(p: &str, max_bytes: u64) -> Result<u64, String> {
+    if p.trim().is_empty() {
+        return Err("Falta la ruta del archivo.".into());
+    }
+    let path = Path::new(p);
+    if !path.is_absolute() {
+        return Err(format!("La ruta debe ser absoluta: {}", p));
+    }
+    let meta = fs::metadata(path).map_err(|_| format!("No existe el archivo: {}", p))?;
+    if !meta.is_file() {
+        return Err(format!("No es un archivo: {}", p));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "El archivo pesa {:.1} MB y el máximo es {:.1} MB.",
+            meta.len() as f64 / 1_048_576.0,
+            max_bytes as f64 / 1_048_576.0
+        ));
+    }
+    Ok(meta.len())
+}
+
+fn strip_trailing_time(s: &str) -> String {
+    let t = s.trim_end();
+    let mut base = t;
+    for suf in ["a.m.", "p.m.", "a. m.", "p. m.", "A.M.", "P.M.", "AM", "PM", "am", "pm"] {
+        if base.to_lowercase().ends_with(&suf.to_lowercase()) {
+            base = base[..base.len() - suf.len()].trim_end();
+            break;
+        }
+    }
+    let idx = base.rfind(' ').map(|i| i + 1).unwrap_or(0);
+    let last = &base[idx..];
+    let mut parts = last.split(':');
+    let is_time = match (parts.next(), parts.next(), parts.next()) {
+        (Some(h), Some(m), None) => {
+            !h.is_empty()
+                && h.len() <= 2
+                && h.chars().all(|c| c.is_ascii_digit())
+                && m.len() == 2
+                && m.chars().all(|c| c.is_ascii_digit())
+        }
+        _ => false,
+    };
+    if is_time {
+        base[..idx].trim_end().to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// Limpia una fila de la lista de chats: "1 unread message X 4:15 PM último" -> "X 4:15 PM último".
+pub fn clean_chat_line(line: &str) -> String {
+    let mut n = line.trim().to_string();
+    for p in ["Ver estado ", "View status "] {
+        if n.to_lowercase().starts_with(&p.to_lowercase()) {
+            n = n[p.len()..].to_string();
+            break;
+        }
+    }
+    if let Some(space) = n.find(' ') {
+        if n[..space].parse::<u32>().is_ok() {
+            let rest = &n[space + 1..];
+            let rl = rest.to_lowercase();
+            for p in [
+                "unread messages ",
+                "unread message ",
+                "mensajes no leídos ",
+                "mensaje no leído ",
+                "mensajes sin leer ",
+                "mensaje sin leer ",
+            ] {
+                if rl.starts_with(p) {
+                    n = rest[p.len()..].trim_start().to_string();
+                    break;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Recorta texto largo (por caracteres, no bytes).
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn fold(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            other => other,
+        })
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+/// Busca la foto de un cliente dentro de la carpeta de medios (jpg/png/webp),
+/// por número de contacto (solo dígitos) o por nombre normalizado.
+pub fn resolve_media(media_dir: &Path, contact: &str, name: &str) -> Result<PathBuf, String> {
+    if !media_dir.exists() {
+        return Err(format!("La carpeta de medios no existe: {}", media_dir.display()));
+    }
+    let exts = ["jpg", "jpeg", "png", "webp"];
+    let mut files: Vec<PathBuf> = fs::read_dir(media_dir)
+        .map_err(|_| format!("No se pudo leer {}", media_dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| exts.contains(&e.to_lowercase().as_str()))
+                .unwrap_or(false)
+        })
+        .collect();
+    if files.is_empty() {
+        return Err(format!("No hay fotos (jpg/png/webp) en {}", media_dir.display()));
+    }
+    files.sort();
+    let digits: String = contact.chars().filter(|c| c.is_ascii_digit()).collect();
+    let want = fold(name);
+    if digits.len() >= 6 {
+        for f in &files {
+            let b = fold(f.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
+            if b.contains(&digits) {
+                return Ok(f.clone());
+            }
+        }
+    }
+    if !want.is_empty() {
+        for f in &files {
+            let b = fold(f.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
+            if b == want || b.contains(&want) || want.contains(&b) {
+                return Ok(f.clone());
+            }
+        }
+    }
+    Err(format!(
+        "No se encontró foto para \"{}\" en {}",
+        if name.is_empty() { contact } else { name },
+        media_dir.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_to_compacta() {
+        assert_eq!(normalize_to("  @Ejemplo1011  "), "@Ejemplo1011");
+        assert_eq!(normalize_to("+57   300   000 0000"), "+573000000000");
+        assert_eq!(normalize_to("Coco   Gorros"), "Coco Gorros");
+        assert_eq!(normalize_to(""), "");
+    }
+
+    #[test]
+    fn clamp_int_acota() {
+        assert_eq!(clamp_int(None, 1, 50, 12), 12);
+        assert_eq!(clamp_int(Some(0), 1, 50, 12), 1);
+        assert_eq!(clamp_int(Some(999), 1, 50, 12), 50);
+        assert_eq!(clamp_int(Some(7), 1, 50, 12), 7);
+    }
+
+    #[test]
+    fn error_codes() {
+        assert_eq!(error_code_for("Ventana de WhatsApp no encontrada"), "WA_APP_NOT_OPEN");
+        assert_eq!(error_code_for("El chat abierto no parece ser X"), "WA_CHAT_MISMATCH");
+        assert_eq!(error_code_for("No existe el archivo: C:/x.pdf"), "WA_FILE_NOT_FOUND");
+        assert_eq!(error_code_for("TimeoutError: timed out"), "WA_TIMEOUT");
+        assert_eq!(error_code_for("Falta el parámetro \"to\""), "WA_PARAM_MISSING");
+        assert_eq!(error_code_for("algo raro"), "WA_ERROR");
+    }
+
+    #[test]
+    fn with_code_idempotente() {
+        let (t1, c1) = with_code("No existe el archivo: C:/x.pdf");
+        assert_eq!(c1, "WA_FILE_NOT_FOUND");
+        assert!(t1.starts_with("[WA_FILE_NOT_FOUND]"));
+        let (t2, _) = with_code(&t1);
+        assert_eq!(t1, t2);
+    }
+
+    #[test]
+    fn valid_file_path_valida() {
+        assert!(valid_file_path("", 100).is_err());
+        assert!(valid_file_path("relativo.txt", 100).is_err());
+        assert!(valid_file_path("C:/ruta/que-no-existe-12345.pdf", 100).is_err());
+        let me = file!();
+        let abs = std::fs::canonicalize(me).unwrap();
+        let sz = valid_file_path(abs.to_str().unwrap(), 100 * 1024 * 1024).unwrap();
+        assert!(sz > 0);
+    }
+
+    #[test]
+    fn clean_chat_line_quita_prefijos() {
+        assert_eq!(clean_chat_line("1 unread message Juan 4:15 PM hola"), "Juan 4:15 PM hola");
+        assert_eq!(clean_chat_line("View status Carlos 2:49 PM Me avisa"), "Carlos 2:49 PM Me avisa");
+        assert_eq!(clean_chat_line("2 mensajes no leídos Ana 9:05 a.m. ¿hola?"), "Ana 9:05 a.m. ¿hola?");
+    }
+
+    #[test]
+    fn truncate_corta() {
+        assert_eq!(truncate("abcdef", 3), "abc…");
+        assert_eq!(truncate("abc", 10), "abc");
+        assert_eq!(truncate("ñandú", 2), "ña…");
+    }
+
+    #[test]
+    fn resolve_media_por_numero_y_nombre() {
+        let dir = std::env::temp_dir().join(format!("wa-media-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("3001112233.jpg"), b"x").unwrap();
+        fs::write(dir.join("Maria Jose.png"), b"x").unwrap();
+        fs::write(dir.join("nota.txt"), b"x").unwrap();
+
+        assert!(resolve_media(&dir, "3001112233", "").is_ok());
+        let by_name = resolve_media(&dir, "", "María José").unwrap();
+        assert!(by_name.ends_with("Maria Jose.png"));
+        assert!(resolve_media(&dir, "3999999999", "").is_err());
+        assert!(resolve_media(&dir, "", "").is_err());
+        assert!(resolve_media(&dir.join("no-existe"), "1", "").is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

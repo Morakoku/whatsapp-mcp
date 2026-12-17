@@ -5,7 +5,7 @@
 // No envía nada: solo produce la cola y el copy. El envío real lo hace whatsapp-mcp.
 const fs = require('node:fs');
 const path = require('node:path');
-const { normalizeTo, clampInt } = require('./lib');
+const { normalizeTo, clampInt, resolveMedia } = require('./lib');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -20,7 +20,9 @@ const DEFAULTS = {
   quietHours: { enabled: true, start: 20, end: 8 },
   minGapSeconds: 40,             // pausa mínima entre envíos
   maxGapSeconds: 180,            // pausa máxima entre envíos
-  dailyWindowStart: '09:00'      // hora a la que puede empezar la ventana diaria
+  dailyWindowStart: '09:00',     // hora a la que puede empezar la ventana diaria
+  mediaDir: '',                 // carpeta de fotos por cliente (opcional)
+  requirePhoto: false           // si true, solo se incluyen clientes con foto
 };
 
 function emptyState() {
@@ -198,6 +200,8 @@ function planCampaign(input = {}) {
   const minGap = Math.max(0, num(options.minGapSeconds, DEFAULTS.minGapSeconds));
   const maxGap = Math.max(minGap, num(options.maxGapSeconds, DEFAULTS.maxGapSeconds));
   const windowStart = toMinutes(options.dailyWindowStart, 9 * 60);
+  const mediaDir = options.mediaDir || '';
+  const requirePhoto = !!options.requirePhoto;
 
   const now = toDate(input.now) || new Date();
   const state = normalizeState(input.state);
@@ -259,7 +263,13 @@ function planCampaign(input = {}) {
     const text = fillTemplate(template, { nombre: name, tema, dias });
 
     cursor = nextAllowed(cursor, windowStart, quiet);
-    queue.push({ contact, name, text, scheduledAt: cursor.toISOString() });
+    let photo = null;
+    if (mediaDir) {
+      const m = resolveMedia(mediaDir, { contact, name });
+      if (m.ok) { photo = m.path; }
+      else if (requirePhoto) { reject('sin foto'); continue; }
+    }
+    queue.push({ contact, name, text, photo, scheduledAt: cursor.toISOString() });
 
     const gapSeconds = minGap + nextRandom() * (maxGap - minGap);
     cursor = new Date(cursor.getTime() + Math.round(gapSeconds * 1000));

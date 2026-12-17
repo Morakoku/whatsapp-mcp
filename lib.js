@@ -73,4 +73,26 @@ function todayStamp(now = new Date()) {
   return `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}`;
 }
 
-module.exports = { normalizeTo, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate, todayStamp };
+// Busca la foto de un cliente dentro de la carpeta de medios (jpg/png/webp),
+// por número de contacto (solo dígitos) o por nombre normalizado.
+function resolveMedia(mediaDir, { contact = '', name = '' } = {}) {
+  if (!mediaDir || !fs.existsSync(mediaDir)) return { ok: false, error: `La carpeta de medios no existe: ${mediaDir}` };
+  const exts = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+  let files = [];
+  try { files = fs.readdirSync(mediaDir).filter(f => exts.has(path.extname(f).toLowerCase())); } catch { return { ok: false, error: `No se pudo leer ${mediaDir}` }; }
+  if (!files.length) return { ok: false, error: `No hay fotos (jpg/png/webp) en ${mediaDir}` };
+  const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+  const digits = String(contact || '').replace(/\D/g, '');
+  const wantName = norm(name);
+  for (const f of files) {
+    const base = norm(path.basename(f, path.extname(f)));
+    if (digits.length >= 6 && base.includes(digits)) return { ok: true, path: path.join(mediaDir, f), file: f };
+  }
+  for (const f of files) {
+    const base = norm(path.basename(f, path.extname(f)));
+    if (wantName && (base === wantName || base.includes(wantName) || wantName.includes(base))) return { ok: true, path: path.join(mediaDir, f), file: f };
+  }
+  return { ok: false, error: `No se encontró foto para "${name || contact}" en ${mediaDir}` };
+}
+
+module.exports = { normalizeTo, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate, todayStamp, resolveMedia };
