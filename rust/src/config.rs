@@ -42,9 +42,19 @@ impl Default for Config {
             cooldown_hours_per_contact: 6.0,
             daily_limit_per_contact: 30,
             min_send_interval_ms: 2000,
-            quiet_hours: QuietHours { enabled: false, start: 20, end: 7 },
-            timeouts: Timeouts { app_ms: 180_000, browse_ms: 180_000 },
-            audit: AuditCfg { max_bytes: 5_242_880, keep_files: 3 },
+            quiet_hours: QuietHours {
+                enabled: false,
+                start: 20,
+                end: 7,
+            },
+            timeouts: Timeouts {
+                app_ms: 180_000,
+                browse_ms: 180_000,
+            },
+            audit: AuditCfg {
+                max_bytes: 5_242_880,
+                keep_files: 3,
+            },
         }
     }
 }
@@ -84,10 +94,16 @@ pub fn load() -> Config {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null);
     if let Some(v) = raw.get("allowlist").and_then(Value::as_array) {
-        cfg.allowlist = v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        cfg.allowlist = v
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect();
     }
     if let Some(v) = raw.get("allowedRoots").and_then(Value::as_array) {
-        cfg.allowed_roots = v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        cfg.allowed_roots = v
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect();
     }
     if let Some(v) = raw.get("cooldownHoursPerContact").and_then(Value::as_f64) {
         cfg.cooldown_hours_per_contact = v.max(0.0);

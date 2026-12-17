@@ -55,7 +55,11 @@ pub fn check_copy(text: &str) -> CopyCheck {
     if text.contains('—') || text.contains('–') {
         tells.push("guion largo (—/–)".to_string());
     }
-    CopyCheck { ok: tells.is_empty() && spam.is_empty(), tells, spam }
+    CopyCheck {
+        ok: tells.is_empty() && spam.is_empty(),
+        tells,
+        spam,
+    }
 }
 
 /// Generador pseudoaleatorio pequeño y reproducible (LCG).
@@ -66,7 +70,10 @@ impl Lcg {
         Lcg(seed.wrapping_mul(2_654_435_761).wrapping_add(1))
     }
     pub fn next_f64(&mut self) -> f64 {
-        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         ((self.0 >> 33) as f64) / ((1u64 << 31) as f64)
     }
 }
@@ -109,29 +116,65 @@ pub struct Variant {
 fn greetings(idioma: &str) -> &'static [&'static str] {
     match idioma {
         "en" => &["Hi {nombre}", "Hey {nombre}"],
-        _ => &["Hola {nombre}", "Buenas {nombre}", "Hola {nombre}, ¿cómo estás?"],
+        _ => &[
+            "Hola {nombre}",
+            "Buenas {nombre}",
+            "Hola {nombre}, ¿cómo estás?",
+        ],
     }
 }
 
 fn openers(objetivo: &str, idioma: &str) -> &'static [&'static str] {
     match (objetivo, idioma) {
-        ("reactivar", "en") => &["we left {tema} pending", "I'm getting back to you about {tema}"],
-        ("reactivar", _) => &["quedó pendiente lo de {tema}", "te escribo retomando lo de {tema}", "volviendo a lo de {tema}"],
-        ("cobrar", "en") => &["about the invoice for {tema}", "a quick note about the payment for {tema}"],
-        ("cobrar", _) => &["te escribo por la cuenta de cobro de {tema}", "una cosa rápida sobre el pago de {tema}"],
+        ("reactivar", "en") => &[
+            "we left {tema} pending",
+            "I am getting back to you about {tema}",
+        ],
+        ("reactivar", _) => &[
+            "quedó pendiente lo de {tema}",
+            "te escribo retomando lo de {tema}",
+            "volviendo a lo de {tema}",
+        ],
+        ("cobrar", "en") => &[
+            "about the invoice for {tema}",
+            "a quick note about the payment for {tema}",
+        ],
+        ("cobrar", _) => &[
+            "te escribo por la cuenta de cobro de {tema}",
+            "una cosa rápida sobre el pago de {tema}",
+        ],
         ("avisar", "en") => &["quick update on {tema}", "news about {tema}"],
-        ("avisar", _) => &["una cosa rápida: {tema}", "te cuento algo de {tema}", "novedad con {tema}"],
+        ("avisar", _) => &[
+            "una cosa rápida: {tema}",
+            "te cuento algo de {tema}",
+            "novedad con {tema}",
+        ],
         ("agradecer", "en") => &["thanks for {tema}", "really appreciate {tema}"],
         ("agradecer", _) => &["gracias por {tema}", "mil gracias por lo de {tema}"],
-        ("general", "en") => &["I'm writing about {tema}", "a question about {tema}"],
-        _ => &["te escribo por {tema}", "una pregunta sobre {tema}", "hablamos de {tema}"],
+        ("general", "en") => &["I am writing about {tema}", "a question about {tema}"],
+        _ => &[
+            "te escribo por {tema}",
+            "una pregunta sobre {tema}",
+            "hablamos de {tema}",
+        ],
     }
 }
 
 fn closers(idioma: &str) -> &'static [&'static str] {
     match idioma {
-        "en" => &["Shall we pick it up?", "Want to continue?", "Let me know?", "How does that sound?"],
-        _ => &["¿Lo retomamos?", "¿Te parece si seguimos?", "¿Me cuentas?", "¿Qué dices?", "¿Seguimos con eso?"],
+        "en" => &[
+            "Shall we pick it up?",
+            "Want to continue?",
+            "Let me know?",
+            "How does that sound?",
+        ],
+        _ => &[
+            "¿Lo retomamos?",
+            "¿Te parece si seguimos?",
+            "¿Me cuentas?",
+            "¿Qué dices?",
+            "¿Seguimos con eso?",
+        ],
     }
 }
 
@@ -176,12 +219,20 @@ pub fn humanize(o: &HumanizeOptions) -> Vec<Variant> {
     });
     let mut rng = Lcg::new(seed);
     let nombre = if o.nombre.trim().is_empty() {
-        if idioma == "en" { "there" } else { "vecino/a" }
+        if idioma == "en" {
+            "there"
+        } else {
+            "vecino/a"
+        }
     } else {
         o.nombre.trim()
     };
     let tema = if o.tema.trim().is_empty() {
-        if idioma == "en" { "your last order" } else { "tu último pedido" }
+        if idioma == "en" {
+            "your last order"
+        } else {
+            "tu último pedido"
+        }
     } else {
         o.tema.trim()
     };
@@ -229,7 +280,14 @@ mod tests {
     use super::*;
 
     fn opts(objetivo: &str, nombre: &str, tema: &str, n: usize, seed: u64) -> HumanizeOptions {
-        HumanizeOptions { objetivo: objetivo.into(), nombre: nombre.into(), tema: tema.into(), n, seed: Some(seed), ..Default::default() }
+        HumanizeOptions {
+            objetivo: objetivo.into(),
+            nombre: nombre.into(),
+            tema: tema.into(),
+            n,
+            seed: Some(seed),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -256,7 +314,11 @@ mod tests {
 
     #[test]
     fn defaults_sin_nombre_ni_tema() {
-        let vs = humanize(&HumanizeOptions { n: 1, seed: Some(1), ..Default::default() });
+        let vs = humanize(&HumanizeOptions {
+            n: 1,
+            seed: Some(1),
+            ..Default::default()
+        });
         assert_eq!(vs.len(), 1);
         assert!(!vs[0].text.is_empty());
     }
@@ -271,8 +333,13 @@ mod tests {
     #[test]
     fn check_copy_detecta() {
         assert!(!check_copy("Hola, espero que te encuentres bien").ok);
-        assert!(check_copy("Te cuento — es rápido").tells.iter().any(|t| t.contains("guion largo")));
-        assert!(!check_copy("Oferta imperdible, haz clic aquí").spam.is_empty());
+        assert!(check_copy("Te cuento — es rápido")
+            .tells
+            .iter()
+            .any(|t| t.contains("guion largo")));
+        assert!(!check_copy("Oferta imperdible, haz clic aquí")
+            .spam
+            .is_empty());
         assert!(check_copy("Hola Ana, ¿seguimos con lo del pedido?").ok);
     }
 }

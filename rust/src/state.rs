@@ -50,7 +50,10 @@ pub fn load() -> (State, Option<String>) {
     match std::fs::read_to_string(state_path()) {
         Ok(txt) => match serde_json::from_str(&txt) {
             Ok(s) => (s, None),
-            Err(e) => (State::default(), Some(format!("wa-state.json ilegible: {e}"))),
+            Err(e) => (
+                State::default(),
+                Some(format!("wa-state.json ilegible: {e}")),
+            ),
         },
         Err(_) => (State::default(), None),
     }
