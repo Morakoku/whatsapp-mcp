@@ -9,11 +9,13 @@ const fs = require('node:fs');
 const readline = require('node:readline');
 const { normalizeTo, clampInt, withCode, validFilePath, truncate } = require('./lib');
 const { planCampaign, loadState: loadCampaignState } = require('./campaign');
+const { humanize, checkCopy } = require('./humanizer');
 
 const WA_PS1 = path.join(__dirname, 'wa.ps1');
 const AUDIT_DIR = path.join(__dirname, 'audit');
 const STATE_FILE = path.join(AUDIT_DIR, 'wa-state.json');
 const CONFIG_FILE = path.join(__dirname, 'wa-config.json');
+const MEDIA_DIR = path.join(__dirname, 'media');
 const SERVER = { name: 'whatsapp-mcp', version: '0.1.0-beta' };
 
 const DEFAULTS = {
