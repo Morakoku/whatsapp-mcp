@@ -13,9 +13,7 @@
 
 > 🧪 **Beta 0.1.1** (`0.1.1`): es una versión temprana. Se aceptan comentarios, reportes y personas que quieran ayudar a mejorarla. Ver [Contribuir](#contribuir).
 
-![Demo: leer, enviar con dryRun y planificar una campaña](assets/demo.gif)
-
-> 🎬 Animación ilustrativa con datos ficticios (sin ningún contacto real). Si quieres una grabación real de pantalla, el guion y cómo grabarlo están en [docs/DEMO.md](docs/DEMO.md).
+> 🎬 **Video demostrativo:** [▶ ver demo.mp4](assets/demo.mp4) (22 s, 1080p) - generado con [HyperFrames](https://hyperframes.heygen.com) desde `demo/index.html`. El guion y cómo regrabarlo están en [docs/DEMO.md](docs/DEMO.md).
 
 ## Motores y canales
 

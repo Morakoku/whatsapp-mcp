@@ -8,3 +8,6 @@ media/
 *.tgz
 *.mcpb
 rust/target/
+demo/renders/
+demo/.hyperframes/
+demo/node_modules/
