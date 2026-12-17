@@ -1,6 +1,9 @@
 //! tools - catálogo de herramientas MCP (espejo de la versión JS).
 
 use serde_json::{json, Value};
+use std::sync::OnceLock;
+
+static TOOLS_CACHE: OnceLock<Vec<Value>> = OnceLock::new();
 
 fn output_schema() -> Value {
     json!({
@@ -42,8 +45,14 @@ fn tool(name: &str, title: &str, description: &str, schema: Value, read_only: bo
     })
 }
 
-pub fn tools() -> Vec<Value> {
+/// Catálogo de herramientas (se construye una sola vez y se reutiliza).
+pub fn tools() -> &'static [Value] {
+    TOOLS_CACHE.get_or_init(build_tools).as_slice()
+}
+
+fn build_tools() -> Vec<Value> {
     let no_params = json!({ "type": "object", "properties": {}, "additionalProperties": false });
+    let extra = send_extra();
     let mut v = vec![
         tool("wa_help", "Ayuda / tutorial", "Devuelve el saludo, las capacidades y el tutorial de uso de este servidor WhatsApp MCP.", no_params.clone(), true, false),
         tool("wa_status", "Estado del asistente", "Reporta el estado de la app de WhatsApp (ventana/proceso) y del navegador conectado. Útil para diagnosticar antes de operar.", no_params.clone(), true, false),
@@ -65,13 +74,13 @@ pub fn tools() -> Vec<Value> {
         tool("wa_send_text", "Enviar mensaje", "Envía un mensaje de texto en un chat de WhatsApp. Acción real e irreversible: primero dryRun:true para revisar; para enviar pasa confirm:true.",
             json!({ "type": "object", "properties": {
                 "to": to_param(), "text": { "type": "string", "description": "Texto a enviar" },
-                "dryRun": send_extra()["dryRun"].clone(), "confirm": send_extra()["confirm"].clone(), "idempotencyKey": send_extra()["idempotencyKey"].clone()
+                "dryRun": extra["dryRun"].clone(), "confirm": extra["confirm"].clone(), "idempotencyKey": extra["idempotencyKey"].clone()
             }, "required": ["to", "text"], "additionalProperties": false }), false, true),
         tool("wa_send_file", "Enviar archivo", "Envía un archivo (PDF, imagen, etc.) con pie de mensaje opcional. Acción real e irreversible: dryRun primero; para enviar pasa confirm:true.",
             json!({ "type": "object", "properties": {
                 "to": to_param(), "path": { "type": "string", "description": "Ruta absoluta del archivo en este PC" },
                 "caption": { "type": "string", "description": "Pie de mensaje opcional" },
-                "dryRun": send_extra()["dryRun"].clone(), "confirm": send_extra()["confirm"].clone(), "idempotencyKey": send_extra()["idempotencyKey"].clone()
+                "dryRun": extra["dryRun"].clone(), "confirm": extra["confirm"].clone(), "idempotencyKey": extra["idempotencyKey"].clone()
             }, "required": ["to", "path"], "additionalProperties": false }), false, true),
         tool("waweb_open", "Abrir pestaña de WhatsApp Web", "Asegura una pestaña propia de WhatsApp Web en Edge (misma sesión, sin QR) y la deja abierta. Úsala antes de las demás waweb_*.", no_params.clone(), false, false),
         tool("waweb_list_chats", "Listar chats (navegador)", "Lista chats recientes leyendo la base local de WhatsApp Web en la pestaña (funciona en segundo plano). Solo lectura.", no_params.clone(), true, false),
@@ -83,7 +92,7 @@ pub fn tools() -> Vec<Value> {
         tool("waweb_send_text", "Enviar mensaje (navegador)", "Envía un mensaje desde la pestaña de WhatsApp Web en segundo plano (no roba el foco). dryRun primero; confirm:true para enviar.",
             json!({ "type": "object", "properties": {
                 "to": to_param(), "text": { "type": "string", "description": "Texto a enviar" },
-                "dryRun": send_extra()["dryRun"].clone(), "confirm": send_extra()["confirm"].clone(), "idempotencyKey": send_extra()["idempotencyKey"].clone()
+                "dryRun": extra["dryRun"].clone(), "confirm": extra["confirm"].clone(), "idempotencyKey": extra["idempotencyKey"].clone()
             }, "required": ["to", "text"], "additionalProperties": false }), false, true),
         tool("wa_campaign_plan", "Planificar campaña de reactivación", "Planifica una campaña SOLO para clientes que ya escribieron antes (los números sin historial entrante se rechazan: sería spam). Aplica opt-out, cooldown, límite diario y horario; personaliza el copy ({nombre}, {tema}, {dias}) y devuelve la cola con horarios y pausas humanas. NO envía nada.",
             json!({ "type": "object", "properties": {
@@ -99,7 +108,6 @@ pub fn tools() -> Vec<Value> {
                 }, "additionalProperties": false }
             }, "required": ["clients"], "additionalProperties": false }), true, false),
     ];
-    v.shrink_to_fit();
     v
 }
 

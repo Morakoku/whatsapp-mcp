@@ -10,6 +10,16 @@ repository = "https://github.com/Morakoku/whatsapp-mcp"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[dev-dependencies]
+serde_json = "1"
+
+# Binario pequeño y rápido para distribuir el motor Rust
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+opt-level = "z"
+
 [lib]
 name = "whatsapp_mcp"
 path = "src/lib.rs"

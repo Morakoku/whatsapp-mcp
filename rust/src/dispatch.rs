@@ -1,6 +1,5 @@
 //! dispatch - ejecución de las herramientas MCP en Rust (app de escritorio y navegador).
 
-use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -475,9 +474,4 @@ pub fn id_key(id: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
-}
-
-/// Mapa vacío para reservar el estado compartido en mcp.rs.
-pub fn shared_state(ctx: &Ctx) -> Arc<Mutex<HashMap<String, u32>>> {
-    ctx.reg.clone()
 }
