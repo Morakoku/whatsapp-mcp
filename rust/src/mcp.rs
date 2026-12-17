@@ -21,9 +21,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn instructions() -> String {
     "¡Hola! Soy whatsapp-mcp (motor Rust), tu asistente de WhatsApp en este PC (cuenta ya vinculada, sin QR). \
-     Dos canales: (1) app de escritorio: wa_open_app, wa_list_chats, wa_search_chats, wa_open_chat, wa_read_chat, wa_send_text, wa_send_file; \
-     (2) navegador en segundo plano: waweb_open, waweb_list_chats, waweb_read_chat, waweb_send_text. \
-     También wa_status, wa_help, wa_metrics y wa_campaign_plan (planifica campañas SOLO para clientes que ya escribieron; no envía nada). \
+     Dos canales: (1) app de escritorio: wa_open_app, wa_list_chats, wa_search_chats, wa_open_chat, wa_read_chat, wa_export_chat, wa_send_text, wa_send_file, wa_reply, wa_forward, wa_delete_message, wa_search_in_chat, wa_download_media, wa_mark_read, wa_group_info; \
+     (2) navegador en segundo plano: waweb_open, waweb_status, waweb_list_chats, waweb_read_chat, waweb_search_messages, waweb_send_text, waweb_send_file, waweb_reply, waweb_mark_read, waweb_download_media, waweb_export_contacts. \
+     También wa_status, wa_help, wa_metrics, wa_health, wa_unread_summary y wa_campaign_plan/wa_campaign_apply (campañas SOLO para clientes que ya escribieron; no envían nada). \
+     Utilidades: wa_copy_generate, wa_contact_lookup, wa_optout_add/wa_optout_list, wa_templates_save/wa_templates_list, wa_config_get/wa_config_set, wa_audit_tail, wa_idem_clear. \
      Tutorial: prepara el canal → oriéntate con wa_list_chats → lee con wa_read_chat → envía con dryRun:true y luego confirm:true."
         .to_string()
 }

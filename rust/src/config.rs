@@ -36,6 +36,8 @@ pub struct Config {
     pub no_send: bool,
     /// `privacyMode` en wa-config.json: enmascara números de contacto en la auditoría.
     pub privacy_mode: bool,
+    /// `wawebMaxFileBytes`: tamaño máximo para waweb_send_file (el archivo se incrusta en el script).
+    pub waweb_max_file_bytes: u64,
 }
 
 impl Default for Config {
@@ -61,6 +63,7 @@ impl Default for Config {
             },
             no_send: false,
             privacy_mode: false,
+            waweb_max_file_bytes: 16 * 1024 * 1024,
         }
     }
 }
@@ -149,6 +152,9 @@ pub fn load() -> Config {
     }
     if let Some(v) = raw.get("privacyMode").and_then(Value::as_bool) {
         cfg.privacy_mode = v;
+    }
+    if let Some(v) = raw.get("wawebMaxFileBytes").and_then(Value::as_u64) {
+        cfg.waweb_max_file_bytes = v.max(1024);
     }
     // Bloqueo de envíos reales por bandera de línea de comandos o variable de entorno.
     let env_no_send = std::env::var("WA_NO_SEND")

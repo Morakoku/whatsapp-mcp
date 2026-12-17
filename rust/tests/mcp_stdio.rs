@@ -76,7 +76,11 @@ fn tools_list_tiene_las_principales() {
         "wa_status",
         "wa_list_chats",
         "wa_send_text",
+        "wa_reply",
+        "wa_health",
+        "wa_copy_generate",
         "waweb_send_text",
+        "waweb_status",
         "wa_campaign_plan",
         "wa_metrics",
     ] {
@@ -86,6 +90,22 @@ fn tools_list_tiene_las_principales() {
         assert!(t["inputSchema"].is_object());
         assert!(t["annotations"].is_object());
     }
+}
+
+#[test]
+fn wa_copy_generate_responde_variantes_limpias() {
+    let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wa_copy_generate","arguments":{"objetivo":"reactivar","nombre":"Ana","tema":"el pedido","n":2,"maxChars":160}}}"#;
+    let out = run(&[INIT, call]);
+    let res = out.iter().find(|v| v["id"] == 2).expect("respuesta");
+    assert_eq!(res["result"]["isError"], false, "{}", res);
+    let text = res["result"]["content"][0]["text"].as_str().unwrap();
+    let v: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(v["variants"].as_array().unwrap().len(), 2);
+    for variant in v["variants"].as_array().unwrap() {
+        assert_eq!(variant["check"]["ok"], true, "{variant}");
+        assert!(variant["chars"].as_u64().unwrap() <= 160);
+    }
+    assert_eq!(res["result"]["structuredContent"]["ok"], true);
 }
 
 #[test]
