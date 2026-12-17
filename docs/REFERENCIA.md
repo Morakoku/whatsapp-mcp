@@ -237,9 +237,7 @@ Y en tu cliente (ejemplo con el formato `mcpServers` de Claude/Cursor):
 - `lib.js` - utilidades puras con pruebas unitarias.
 - `campaign.js` - planificador de campañas de reactivación. Ver [CAMPANAS.md](CAMPANAS.md).
 - `i18n.js` - etiquetas ES/EN de la interfaz de WhatsApp y detección de idioma.
-- `mcpb/`, `smithery.yaml`, `server.json` - empaquetado y publicación del MCP. Ver [PUBLICACION.md](PUBLICACION.md).
 - `tests/` - pruebas (`node --test tests/`).
-- Documentación técnica: [RESEARCH-WHATSAPP-WEB.md](../RESEARCH-WHATSAPP-WEB.md) y [AUDIT-MCP-BEST-PRACTICES.md](../AUDIT-MCP-BEST-PRACTICES.md).
 
 ## Límites conocidos
 
