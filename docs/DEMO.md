@@ -135,7 +135,7 @@ El README usa un **video MP4** (`assets/demo.mp4`). La demo actual además se ge
 
 ### Publicarlo
 
-1. Guarda el video como `assets/demo.mp4` (o el GIF como `assets/demo.gif`).
+1. Guarda el video como `assets/demo.mp4` si quieres compartir la versión larga (el README usa `assets/demo.gif`; el MP4 se puede regenerar con `npx hyperframes render` desde `demo/`).
 2. En `README.md` (y `README.en.md`) enlázalo:
 
    ```markdown
