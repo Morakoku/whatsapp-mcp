@@ -1,30 +1,33 @@
-# GIF demostrativo: guion y cómo grabarlo
+# GIF demostrativo: guion y cómo grabarlo (seguro para tu privacidad)
 
-Objetivo: un GIF de **20–30 s** para el README que muestre las tres cosas que mejor explican el proyecto: **leer**, **enviar con seguridad (`dryRun`)** y **planificar una campaña**, arrancando con la instalación vía `npx` en cualquier cliente MCP. Cuando esté grabado, se guarda como `assets/demo.gif` y se reemplaza el marcador «GIF próximamente» del README.
+Objetivo: un GIF de **20–30 s** para el README con tres escenas: **leer**, **enviar con seguridad (`dryRun`)** y **planificar una campaña**.
 
-> Regla de oro: usa un **contacto de prueba** y difumina nombres, números, mensajes y cualquier dato real. Nada de chats de clientes en el GIF.
+> 🔒 **Regla de oro de privacidad:** graba SOLO la ventana del agente (OpenCode, Claude, Codex…), nunca la app de WhatsApp ni tu lista de contactos. El modo navegador (`waweb_*`) trabaja en segundo plano contra una pestaña oculta, así que WhatsApp no necesita estar visible en ningún momento.
+>
+> Los nombres, números y mensajes que aparezcan en la grabación deben ser ficticios o difuminados. Nada de chats de clientes reales.
 
 ---
 
 ## 1. Antes de grabar (checklist)
 
-- [ ] WhatsApp de escritorio abierto y vinculado; contacto de prueba con 2–3 mensajes previos.
-- [ ] Servidor disponible con `npx -y @morakoku/whatsapp-mcp` (o `node mcp-server.js` desde el repo si aún no está publicado en npm).
-- [ ] MCP registrado en el cliente que vayas a mostrar (OpenCode, Claude Code/Desktop, Codex, Cursor…): todos usan el mismo comando stdio.
-- [ ] `wa-config.json` con `allowlist` limitada al contacto de prueba (para no enviar a nadie más por accidente).
-- [ ] Ventana del cliente (OpenCode, Claude Desktop, Codex…) y de WhatsApp limpias: sin pestañas personales, sin notificaciones, sin tokens visibles.
-- [ ] Escritorio ordenado, fondo neutro y zoom de interfaz legible (125–150 %).
+- [ ] WhatsApp abierto (app de escritorio **o** pestaña de WhatsApp Web en Edge) pero **fuera de la región grabada** (minimizado o en otra pantalla).
+- [ ] Servidor disponible con `npx -y @morakoku/whatsapp-mcp` (o `node mcp-server.js` desde el repo).
+- [ ] MCP registrado en el cliente que vayas a mostrar.
+- [ ] `wa-config.json` con `allowlist` limitada al contacto de prueba y `quietHours` desactivado.
+- [ ] Un contacto de prueba guardado con nombre ficticio («Contacto Demo») o, mejor, **tu propio número** (chat contigo mismo) para no involucrar a nadie.
+- [ ] Ventana del agente limpia: sin pestañas personales, sin notificaciones, sin tokens visibles, fuente grande y tema legible.
 - [ ] Notificaciones de Windows en «no molestar».
+- [ ] Región de grabación encuadrada SOLO a la ventana del agente.
 
 ---
 
 ## 2. Guion escena por escena
 
-Duración sugerida: **intro npx → 0:00–0:03**, **escena 1 (leer) → 0:03–0:11**, **escena 2 (dryRun) → 0:11–0:20**, **escena 3 (campaña) → 0:20–0:28**.
+Duración sugerida: **intro → 0:00–0:03**, **escena 1 (leer) → 0:03–0:11**, **escena 2 (dryRun) → 0:11–0:20**, **escena 3 (campaña) → 0:20–0:28**.
 
-### Intro - instalación con npx (0:00–0:03)
+### Intro - instalación (0:00–0:03)
 
-**Visual:** un plano corto del archivo de configuración del cliente (o de la terminal) con:
+**Visual:** terminal o archivo de configuración del cliente con:
 
 ```powershell
 npx -y @morakoku/whatsapp-mcp
@@ -34,7 +37,7 @@ npx -y @morakoku/whatsapp-mcp
 
 ### Escena 1 - Leer (0:03–0:11)
 
-**Prompt exacto (lo escribes en el agente):**
+**Prompt exacto:**
 
 > Léeme los últimos 5 mensajes de @Contacto Demo y resúmeme qué me pidió.
 
@@ -47,11 +50,11 @@ wa_read_chat  { "to": "@Contacto Demo", "last": 5 }
 
 **Qué debe verse:**
 
-1. La llamada a `wa_list_chats` y el contacto en la lista.
-2. La llamada a `wa_read_chat` y los 5 mensajes (con el contenido difuminado o de prueba).
+1. La llamada a `wa_list_chats` con la salida de texto (recorta o difumina cualquier fila que no sea el contacto demo).
+2. La llamada a `wa_read_chat` y los mensajes de prueba.
 3. La respuesta del agente: un resumen corto («te pidió la cotización de las gorras y el envío de la factura»).
 
-**Texto en pantalla (opcional, abajo):** «Lee tus chats sin QR ni sesiones nuevas».
+**Texto en pantalla:** «Lee tus chats sin QR ni sesiones nuevas».
 
 ### Escena 2 - Enviar con `dryRun` (0:11–0:20)
 
@@ -72,10 +75,10 @@ wa_send_text {
 **Qué debe verse:**
 
 1. La llamada con `dryRun: true` resaltada.
-2. La salida con el texto exacto, `dryRun: true` y `sent: false` (o equivalente).
-3. Que **no** aparece ningún mensaje nuevo en WhatsApp.
+2. La salida con el texto exacto y `DryRun: no enviado`.
+3. Si quieres un cierre, repite con `confirm: true` **y otra `idempotencyKey`** (no reutilices la clave del ensayo) — pero entonces el mensaje sale de verdad: usa tu propio número.
 
-**Texto en pantalla:** «`dryRun` primero: revisa antes de enviar». Si quieres un cierre, repite la llamada con `confirm: true` **y otra `idempotencyKey`** para que el mensaje aparezca en WhatsApp; no reutilices la clave del ensayo.
+**Texto en pantalla:** «`dryRun` primero: revisa antes de enviar».
 
 ### Escena 3 - Campaña (0:20–0:28)
 
@@ -114,28 +117,28 @@ wa_campaign_plan {
 
 ### Herramienta recomendada: ScreenToGif
 
-1. Descárgalo de su repositorio oficial: https://github.com/NickeManarin/ScreenToGif (o su sitio oficial).
-2. Abre **Grabadora → Región** y encuadra solo la zona necesaria (agente + WhatsApp), no todo el monitor.
-3. FPS: **10–15** basta para UI. Activa «capturar cursor» solo si ayuda a seguir la escena.
-4. Graba una escena por archivo (más fácil de recortar que un GIF largo).
-5. En el editor de ScreenToGif: borra frames de espera, recorta el sobrante, difumina datos sensibles con la herramienta de desenfoque y acelera los tramos muertos.
+1. Descárgalo de su repositorio oficial: https://github.com/NickeManarin/ScreenToGif
+2. **Grabadora → Región**: encuadra SOLO la ventana del agente.
+3. FPS: **10–15** basta para UI. Captura el cursor solo si ayuda.
+4. Graba una escena por archivo (más fácil de recortar).
+5. En el editor: borra frames de espera, recorta sobrante, acelera tramos muertos y difumina cualquier dato real con la herramienta de desenfoque.
 6. Exporta a GIF con **15 fps** y ancho **900–1200 px**.
 
 ### Alternativas
 
-- **LICEcap**: grabación rápida y directa a GIF (menos edición).
-- **OBS Studio**: graba en MP4 y luego convierte a GIF (mejor calidad y control).
+- **LICEcap**: grabación directa a GIF (menos edición).
+- **OBS Studio**: graba MP4 y convierte a GIF (mejor control).
 
 ### Optimizar el GIF (objetivo: < 5 MB)
 
-- Convierte el MP4 y baja de fps: `gifski --fps 15 --width 1000 -o demo.gif video.mp4` (o usa ezgif.com).
-- Elimina frames repetidos y recorta los silencios del agente.
+- `gifski --fps 15 --width 1000 -o demo.gif video.mp4` (o ezgif.com).
+- Elimina frames repetidos y recorta silencios del agente.
 - Si pesa demasiado: reduce ancho, baja a 10 fps o acorta la escena 3.
 
 ### Publicarlo
 
 1. Guarda el archivo como `assets/demo.gif`.
-2. En `README.md` (y `README.en.md` si quieres), sustituye el marcador:
+2. En `README.md` (y `README.en.md`), sustituye el marcador:
 
    ```markdown
    > 🎬 **GIF demostrativo: próximamente.** ...
@@ -146,13 +149,14 @@ wa_campaign_plan {
    ```markdown
    ![Demo: leer, enviar con dryRun y planificar una campaña](assets/demo.gif)
    ```
-3. Revisa que se vea bien en el tema claro y oscuro de GitHub.
+
+3. Revisa que se vea bien en tema claro y oscuro.
 
 ---
 
 ## 4. Problemas comunes
 
-- **La primera ejecución de `npx` tarda:** descarga el paquete. Haz un arranque previo y graba cuando ya esté en caché.
-- **La app de WhatsApp no recibe foco:** no toques el mouse/teclado mientras corre la herramienta; si falla, reintenta con `wa_open_app`.
-- **`wa_send_file` falla por el diálogo nativo:** para el GIF usa solo texto; el envío de archivos va aparte.
-- **Se ve información real:** vuelve a grabar. Es más rápido que difuminar frame a frame.
+- **Se ve la lista de contactos:** para. Reencuadra solo el agente o minimiza WhatsApp y usa `waweb_*` (segundo plano). Vuelve a grabar: es más rápido que difuminar frame a frame.
+- **La primera ejecución de `npx` tarda:** haz un arranque previo y graba con el paquete en caché.
+- **La app no recibe foco:** no toques el mouse/teclado mientras corre la herramienta; si falla, reintenta con `wa_open_app`.
+- **`wa_send_file` falla por el diálogo nativo:** para el GIF usa solo texto.
