@@ -11,10 +11,6 @@
 
 > 🧪 Beta 0.1.1 (`0.1.1`). Early version: feedback and contributors welcome.
 
-![whatsapp-mcp demo](assets/demo.gif)
-
-> 🎬 22 s demo (GIF; [▶ full MP4](assets/demo.mp4)) - made with [HyperFrames](https://hyperframes.heygen.com) from `demo/index.html`. Script in [docs/DEMO.md](docs/DEMO.md).
-
 ## Engines and channels
 
 The **distribution channel** is the standard MCP server (stdio) from the npm package: `mcp-server.js` + `lib.js` (Node.js 18+). It speaks plain MCP, so it works the same in any client (OpenCode, Claude Code/Desktop, Codex, Cursor...).
