@@ -8,6 +8,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const readline = require('node:readline');
 const { normalizeTo, clampInt, withCode, validFilePath, truncate } = require('./lib');
+const { planCampaign, loadState: loadCampaignState } = require('./campaign');
 
 const WA_PS1 = path.join(__dirname, 'wa.ps1');
 const AUDIT_DIR = path.join(__dirname, 'audit');
@@ -353,6 +354,47 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { ...TO, text: { type: 'string', description: 'Texto a enviar' }, ...SEND_EXTRA }, required: ['to', 'text'], additionalProperties: false },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
+  },
+  {
+    name: 'wa_campaign_plan',
+    title: 'Planificar campaña de reactivación',
+    description: 'Planifica una campaña SOLO para clientes que ya escribieron antes (los números sin historial entrante se rechazan: sería spam). Aplica opt-out, cooldown, límite diario y horario; personaliza el copy ({nombre}, {tema}, {dias}) y devuelve la cola con horarios y pausas humanas. NO envía nada.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clients: {
+          type: 'array',
+          description: 'Clientes a reactivar (solo los que ya escribieron)',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              contact: { type: 'string', description: 'Número o contacto tal como aparece en WhatsApp' },
+              lastInboundAt: { type: 'string', description: 'Fecha ISO en que el cliente escribió por última vez' },
+              lastTopic: { type: 'string', description: 'De qué habló (se inserta como {tema})' },
+              optedOut: { type: 'boolean' }
+            },
+            required: ['contact', 'lastInboundAt'],
+            additionalProperties: false
+          }
+        },
+        template: { type: 'string', description: 'Plantilla del mensaje con {nombre}, {tema}, {dias}' },
+        variants: { type: 'array', items: { type: 'string' }, description: 'Variantes de plantilla para alternar (anti-bot)' },
+        cooldownDays: { type: 'integer', minimum: 0, description: 'Días mínimos desde el último mensaje al contacto (default 30)' },
+        maxPerDay: { type: 'integer', minimum: 1, maximum: 100, description: 'Máximo de mensajes hoy (default 20)' },
+        minGapSeconds: { type: 'integer', minimum: 10, description: 'Pausa mínima entre mensajes (default 40)' },
+        maxGapSeconds: { type: 'integer', minimum: 10, description: 'Pausa máxima entre mensajes (default 180)' },
+        quietHours: {
+          type: 'object',
+          properties: { enabled: { type: 'boolean' }, start: { type: 'integer' }, end: { type: 'integer' } },
+          additionalProperties: false
+        }
+      },
+      required: ['clients'],
+      additionalProperties: false
+    },
+    outputSchema: OUTPUT_SCHEMA,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   }
 ];
 
@@ -442,6 +484,16 @@ async function dispatch(name, a = {}, reqId) {
       break;
     }
     case 'wa_search_chats': args = ['search', '-To', a.to]; break;
+    case 'wa_campaign_plan': {
+      if (!Array.isArray(a.clients) || a.clients.length === 0) return invalid('Falta "clients": envía al menos [{name, contact, lastInboundAt}].');
+      const state = loadCampaignState(path.join(AUDIT_DIR, 'campaign-state.json'));
+      const options = {};
+      for (const k of ['template', 'variants', 'cooldownDays', 'maxPerDay', 'minGapSeconds', 'maxGapSeconds', 'quietHours', 'dailyWindowStart']) {
+        if (a[k] !== undefined) options[k] = a[k];
+      }
+      const plan = planCampaign({ clients: a.clients, options, state, now: new Date(), random: Math.random });
+      return { isError: false, text: JSON.stringify(plan, null, 1) };
+    }
     case 'wa_open_chat': args = ['open', '-To', a.to]; break;
     case 'wa_read_chat': args = ['read', '-To', a.to, '-Last', String(clampInt(a.last, { min: 1, max: 50, def: 12 }))]; break;
     case 'wa_send_text':
