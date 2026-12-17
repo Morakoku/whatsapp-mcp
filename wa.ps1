@@ -139,7 +139,8 @@ function Set-ElementText($el, $value) {
   Start-Sleep -Milliseconds 200
   [System.Windows.Forms.SendKeys]::SendWait('^a')
   [System.Windows.Forms.SendKeys]::SendWait('{DEL}')
-  $escaped = [regex]::Replace($value, '[+^%~()\[\]{}]', { param($m) '{' + $m.Value + '}' })
+  $clean = $value -replace '[\r\n\t\b]', ' '
+  $escaped = [regex]::Replace($clean, '[+^%~()\[\]{}]', { param($m) '{' + $m.Value + '}' })
   [System.Windows.Forms.SendKeys]::SendWait($escaped)
   return 'keys'
 }

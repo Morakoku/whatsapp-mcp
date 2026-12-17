@@ -2,3 +2,6 @@ audit/
 node_modules/
 wa-config.json
 target/
+media/
+*.log
+.env

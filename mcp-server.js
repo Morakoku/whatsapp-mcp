@@ -6,6 +6,7 @@
 const { execFile } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
+const os = require('node:os');
 const readline = require('node:readline');
 const { normalizeTo, clampInt, withCode, validFilePath, truncate } = require('./lib');
 const { planCampaign, loadState: loadCampaignState } = require('./campaign');
@@ -25,7 +26,8 @@ const DEFAULTS = {
   minSendIntervalMs: 2000,       // espera mínima entre envíos consecutivos (global)
   quietHours: { enabled: false, start: 20, end: 7 },
   timeouts: { appMs: 180000, browseMs: 180000 },
-  audit: { maxBytes: 5242880, keepFiles: 3 }
+  audit: { maxBytes: 5242880, keepFiles: 3 },
+  allowedRoots: []               // raíces permitidas para wa_send_file (vacío = cualquiera, salvo UNC)
 };
 
 function loadConfig() {
@@ -41,9 +43,30 @@ function loadConfig() {
 const CONFIG = loadConfig();
 
 function loadState() {
-  try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch { return { contacts: {}, idem: {} }; }
+  try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); }
+  catch (e) {
+    if (fs.existsSync(STATE_FILE)) STATE_ERROR = e.message;
+    return { contacts: {}, idem: {} };
+  }
 }
+let STATE_ERROR = null;
 const STATE = loadState();
+
+// Clave canónica de contacto: dígitos si hay número, si no el nombre en minúsculas.
+// Evita que "+57 300 000 0000" y "3000000000" cuenten como contactos distintos.
+function contactKey(to) {
+  const n = normalizeTo(to);
+  const digits = n.replace(/\D/g, '');
+  return digits.length >= 6 ? digits : n.toLowerCase();
+}
+
+// Serializa los envíos: evita carreras entre comprobación y registro de límites.
+let sendChain = Promise.resolve();
+function withSendLock(fn) {
+  const run = sendChain.then(fn, fn);
+  sendChain = run.then(() => { }, () => { });
+  return run;
+}
 function saveState() {
   try { fs.mkdirSync(AUDIT_DIR, { recursive: true }); fs.writeFileSync(STATE_FILE, JSON.stringify(STATE)); } catch { }
 }
@@ -89,10 +112,13 @@ async function runWa(args, reqId) {
 }
 
 // --- Modo navegador (segundo plano) vía CLI de browse ---
-const BROWSE = path.join(process.env.USERPROFILE || 'C:\\Users\\edwin', '.local', 'bin', 'browse.exe');
+const BROWSE = process.env.BROWSE_BIN || path.join(os.homedir(), '.local', 'bin', 'browse.exe');
 const WA_TAB = 'whatsapp-web';
 
 async function runBrowse(args, reqId) {
+  if (!fs.existsSync(BROWSE)) {
+    return { isError: true, text: `CLI browse no encontrado (${BROWSE}). Instálalo o define la variable BROWSE_BIN.` };
+  }
   const r = await execTracked(reqId, BROWSE, args,
     { timeout: CONFIG.timeouts.browseMs, maxBuffer: 20 * 1024 * 1024, windowsHide: true });
   if (r.isError) return withCode(r);
@@ -145,15 +171,18 @@ if (!ok) throw new Error('El chat abierto no parece ser ' + to + ' (caja: ' + la
 // --- Reglas para envíos ---
 function checkContactPolicy(to) {
   const contact = normalizeTo(to);
-  const digits = contact.replace(/\D/g, '');
+  const key = contactKey(to);
+  if (STATE_ERROR) {
+    return { ok: false, error: `Estado de límites ilegible (${STATE_ERROR}). Repara o borra audit/wa-state.json conscientemente antes de enviar.` };
+  }
   if (CONFIG.allowlist.length) {
     const allowed = CONFIG.allowlist.some(x => {
-      const nx = normalizeTo(x), nd = nx.replace(/\D/g, '');
-      return nx.toLowerCase() === contact.toLowerCase() || (nd.length >= 6 && digits.includes(nd));
+      const kx = contactKey(x);
+      return kx === key || (kx.length >= 6 && key.includes(kx)) || (key.length >= 6 && kx.includes(key));
     });
     if (!allowed) return { ok: false, error: `El contacto ${contact} no está en la lista blanca (wa-config.json → allowlist).` };
   }
-  const rec = STATE.contacts[contact];
+  const rec = STATE.contacts[key];
   if (rec && rec.lastAt) {
     const hours = (Date.now() - rec.lastAt) / 3600000;
     if (hours < CONFIG.cooldownHoursPerContact) {
@@ -174,12 +203,13 @@ function checkContactPolicy(to) {
 }
 
 function registerSend(contact) {
+  const key = contactKey(contact);
   const today = new Date().toISOString().slice(0, 10);
-  const rec = STATE.contacts[contact] || { lastAt: 0, day: '', count: 0 };
+  const rec = STATE.contacts[key] || { lastAt: 0, day: '', count: 0 };
   if (rec.day !== today) { rec.day = today; rec.count = 0; }
   rec.lastAt = Date.now();
   rec.count++;
-  STATE.contacts[contact] = rec;
+  STATE.contacts[key] = rec;
   saveState();
 }
 
@@ -208,7 +238,7 @@ const INSTRUCTIONS =
   '¡Hola! Soy whatsapp-mcp, tu asistente de WhatsApp en este PC (cuenta ya vinculada, sin QR). ' +
   'Dos canales: (1) app de escritorio: wa_open_app, wa_list_chats, wa_search_chats, wa_open_chat, wa_read_chat, wa_send_text, wa_send_file (toma el foco unos segundos); ' +
   '(2) navegador en segundo plano: waweb_open, waweb_list_chats, waweb_read_chat, waweb_send_text (no roba el foco si Edge está conectado). ' +
-  'También wa_status y wa_help. ' +
+  'También wa_status, wa_help y wa_campaign_plan (planifica campañas SOLO para clientes que ya escribieron, con cooldown y copy personalizado; no envía nada). ' +
   'Tutorial: prepara el canal (wa_open_app o waweb_open) → oriéntate (wa_list_chats / waweb_list_chats) → lee (wa_read_chat) → ' +
   'envía con dryRun:true para revisar y luego confirm:true para enviar de verdad. ' +
   'Cada envío real queda en audit/, hay cooldown por contacto y límite diario (wa-config.json).';
@@ -455,6 +485,13 @@ async function dispatch(name, a = {}, reqId) {
     if (e) return e;
     const v = validFilePath(a.path);
     if (!v.ok) return invalid(v.error);
+    if (/^\\\\/.test(a.path)) return invalid('Las rutas UNC (\\\\servidor\\...) no están permitidas.');
+    const roots = Array.isArray(CONFIG.allowedRoots) ? CONFIG.allowedRoots : [];
+    if (roots.length) {
+      const abs = path.resolve(a.path).toLowerCase();
+      const okRoot = roots.some(r => { const rr = path.resolve(r).toLowerCase(); return abs === rr || abs.startsWith(rr + path.sep); });
+      if (!okRoot) return invalid(`La ruta debe estar dentro de una raíz permitida: ${roots.join(', ')}`);
+    }
   }
 
   const isSend = name === 'wa_send_text' || name === 'wa_send_file' || name === 'waweb_send_text';
@@ -549,7 +586,7 @@ console.log('Mensaje enviado y verificado a ' + ${JSON.stringify(a.to)});`;
       wawebRun = runWaWeb(jsOpenChat(a.to) + `
 const compose = page.locator('footer [contenteditable="true"], footer [role="textbox"]').first();
 await compose.click();
-await page.keyboard.type(${text});
+await page.keyboard.insertText(${text});
 ${finalStep}
 `, reqId);
       break;
@@ -584,6 +621,10 @@ ${finalStep}
 }
 
 // --- Recursos: documentos del repo ---
+function filePathFromUri(uri) {
+  return decodeURIComponent(String(uri || '').replace(/^file:\/\/\//, '')).replace(/\//g, path.sep);
+}
+
 function listDocs() {
   const docs = [];
   const root = __dirname;
@@ -661,7 +702,8 @@ rl.on('line', async (line) => {
     const args = (params && params.arguments) || {};
     pending++;
     try {
-      const res = await dispatch(name, args, reqId);
+      const isSendTool = /^wa(web)?_send_/.test(name || '');
+      const res = isSendTool ? await withSendLock(() => dispatch(name, args, reqId)) : await dispatch(name, args, reqId);
       if (res && res.unknown) {
         fail(msg, -32602, 'Herramienta desconocida: ' + name);
       } else {
@@ -679,12 +721,17 @@ rl.on('line', async (line) => {
     respond(msg, { resources: listDocs() });
   } else if (method === 'resources/read') {
     const uri = params && params.uri;
-    try {
-      const p = decodeURIComponent(String(uri || '').replace(/^file:\/\/\//, '')).replace(/\//g, path.sep);
-      const text = fs.readFileSync(p, 'utf8');
-      respond(msg, { contents: [{ uri, mimeType: p.endsWith('.md') ? 'text/markdown' : 'text/plain', text }] });
-    } catch (e) {
-      fail(msg, -32602, 'Recurso no legible: ' + (params && params.uri));
+    // Solo se sirven los documentos publicados por listDocs(): nunca rutas arbitrarias del disco.
+    const known = listDocs().find(d => d.uri === uri);
+    if (!known) {
+      fail(msg, -32602, 'Recurso no disponible: ' + uri);
+    } else {
+      try {
+        const text = fs.readFileSync(filePathFromUri(known.uri), 'utf8');
+        respond(msg, { contents: [{ uri, mimeType: known.mimeType, text }] });
+      } catch (e) {
+        fail(msg, -32603, 'No se pudo leer el recurso: ' + uri);
+      }
     }
   } else if (method === 'prompts/list') {
     respond(msg, { prompts: PROMPTS });
