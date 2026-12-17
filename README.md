@@ -13,7 +13,9 @@
 
 > 🧪 **Beta 0.1.1** (`0.1.1`): es una versión temprana. Se aceptan comentarios, reportes y personas que quieran ayudar a mejorarla. Ver [Contribuir](#contribuir).
 
-> 🎬 **Video demostrativo:** [▶ ver demo.mp4](assets/demo.mp4) (22 s, 1080p) - generado con [HyperFrames](https://hyperframes.heygen.com) desde `demo/index.html`. El guion y cómo regrabarlo están en [docs/DEMO.md](docs/DEMO.md).
+![Demo de whatsapp-mcp](assets/demo.gif)
+
+> 🎬 Demo de 22 s (GIF; [▶ video completo en MP4](assets/demo.mp4)) - generada con [HyperFrames](https://hyperframes.heygen.com) desde `demo/index.html`. Guion y cómo regrabarla en [docs/DEMO.md](docs/DEMO.md).
 
 ## Motores y canales
 

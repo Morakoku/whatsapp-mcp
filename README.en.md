@@ -11,7 +11,9 @@
 
 > 🧪 Beta 0.1.1 (`0.1.1`). Early version: feedback and contributors welcome.
 
-> 🎬 **Demo GIF: coming soon.** In the meantime, the scene script and recording guide are in [docs/DEMO.md](docs/DEMO.md).
+![whatsapp-mcp demo](assets/demo.gif)
+
+> 🎬 22 s demo (GIF; [▶ full MP4](assets/demo.mp4)) - made with [HyperFrames](https://hyperframes.heygen.com) from `demo/index.html`. Script in [docs/DEMO.md](docs/DEMO.md).
 
 ## Engines and channels
 
