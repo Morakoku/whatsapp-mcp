@@ -87,6 +87,11 @@ Copia `wa-config.example.json` como `wa-config.json` (queda ignorado por git) pa
 - `wa.ps1` - control de la app de escritorio por UI Automation (PowerShell).
 - `mcp-server.js` - servidor MCP (stdio) que expone las herramientas, con esquemas estrictos, anotaciones, validación, límite de frecuencia y bitácora.
 - `wa-toolkit.js` - utilidades para WhatsApp Web en el navegador (IndexedDB/DOM).
+- `lib.js` - utilidades puras (normalización, límites, códigos de error) con pruebas unitarias.
+- `campaign.js` - planificador de campañas de reactivación SOLO para clientes que ya escribieron (cooldown, opt-out, copy personalizado, ritmo humano). Ver [docs/CAMPANAS.md](docs/CAMPANAS.md).
+- `i18n.js` - etiquetas ES/EN de la interfaz de WhatsApp y detección de idioma.
+- `mcpb/`, `smithery.yaml`, `server.json` - empaquetado y publicación del MCP. Ver [docs/PUBLICACION.md](docs/PUBLICACION.md).
+- `tests/` - pruebas (`node --test tests/`).
 - Documentación técnica: [RESEARCH-WHATSAPP-WEB.md](RESEARCH-WHATSAPP-WEB.md) y [AUDIT-MCP-BEST-PRACTICES.md](AUDIT-MCP-BEST-PRACTICES.md).
 
 ## Límites conocidos
