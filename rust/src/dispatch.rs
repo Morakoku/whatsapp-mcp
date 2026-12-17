@@ -7,17 +7,23 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::assistant;
 use crate::campaign::{self, Client, DateTime, HourValue, Options, PlanInput};
 use crate::config::Config;
+use crate::humanizer::HumanizeOptions;
 use crate::metrics::MetricsLog;
 use crate::runners::{self, Registry};
 use crate::state::{self, IdemEntry, State};
 use crate::util;
+use crate::web;
 
 /// Ejecutor de comandos inyectable: recibe los argumentos y la clave de la
 /// petición (para cancelación) y devuelve la salida o un error legible.
 /// La implementación real lanza PowerShell/browse; las pruebas usan un fake.
 pub type Runner = Arc<dyn Fn(&[&str], &str) -> Result<String, String> + Send + Sync>;
+
+/// Como [`Runner`] pero con contenido para stdin (scripts largos del navegador).
+pub type RunnerStdin = Arc<dyn Fn(&[&str], &str, &str) -> Result<String, String> + Send + Sync>;
 
 pub struct Ctx {
     pub cfg: Config,
@@ -36,6 +42,8 @@ pub struct Ctx {
     pub runner_wa: Runner,
     /// Ejecutor del CLI del navegador (inyectable en pruebas).
     pub runner_browse: Runner,
+    /// Ejecutor del CLI del navegador cuando el script va por stdin.
+    pub runner_browse_stdin: RunnerStdin,
     /// Métricas de uso por herramienta (#49).
     pub metrics: Arc<MetricsLog>,
 }
@@ -109,6 +117,17 @@ impl Ctx {
             runners::run(cmd, browse_timeout, key, &reg_browse)
         });
 
+        let reg_browse_stdin = reg.clone();
+        let runner_browse_stdin: RunnerStdin = Arc::new(move |args, input, key| {
+            let bin = runners::browse_bin()
+                .ok_or("CLI browse no encontrado. Instálalo o define BROWSE_BIN.")?;
+            let mut cmd = Command::new(bin);
+            for a in args {
+                cmd.arg(a);
+            }
+            runners::run_with_input(cmd, browse_timeout, key, &reg_browse_stdin, Some(input))
+        });
+
         Ctx {
             cfg,
             state: Arc::new(Mutex::new(st)),
@@ -120,6 +139,7 @@ impl Ctx {
             data_dir,
             runner_wa,
             runner_browse,
+            runner_browse_stdin,
             metrics,
         }
     }
@@ -192,6 +212,11 @@ fn allowlist_match(allowlist: &[String], key: &str) -> bool {
 fn check_policy(ctx: &Ctx, to: &str) -> Result<(), String> {
     if let Some(e) = &ctx.state_error {
         return Err(format!("Estado de límites ilegible ({e}). Repara o borra audit/wa-state.json conscientemente antes de enviar."));
+    }
+    if assistant::is_opted_out(&ctx.data_dir.join("wa-optout.json"), to) {
+        return Err(format!(
+            "El contacto {to} está en la lista de opt-out: no se le envían mensajes (revisa wa_optout_list)."
+        ));
     }
     let key = contact_key(to);
     if !allowlist_match(&ctx.cfg.allowlist, &key) {
@@ -408,13 +433,16 @@ fn run_wa(ctx: &Ctx, args: &[&str], key: &str) -> Result<String, String> {
     (ctx.runner_wa)(args, key)
 }
 
-fn run_browse(ctx: &Ctx, args: &[&str], key: &str) -> Result<String, String> {
-    let out = (ctx.runner_browse)(args, key)?;
+fn strip_console(out: String) -> String {
     if let Some(i) = out.find("Console:") {
-        Ok(out[i + "Console:".len()..].trim().to_string())
+        out[i + "Console:".len()..].trim().to_string()
     } else {
-        Ok(out.trim().to_string())
+        out.trim().to_string()
     }
+}
+
+fn run_browse(ctx: &Ctx, args: &[&str], key: &str) -> Result<String, String> {
+    (ctx.runner_browse)(args, key).map(strip_console)
 }
 
 fn ensure_tab(ctx: &Ctx, key: &str) -> Result<(), String> {
@@ -436,46 +464,21 @@ fn ensure_tab(ctx: &Ctx, key: &str) -> Result<(), String> {
 
 fn run_web(ctx: &Ctx, script: &str, key: &str) -> Result<String, String> {
     ensure_tab(ctx, key)?;
-    run_browse(
-        ctx,
-        &["execute", "--tab", "whatsapp-web", "--code", script],
-        key,
-    )
-}
-
-fn js_open_chat(to: &str) -> String {
-    let to_json = serde_json::to_string(to).unwrap_or_else(|_| "\"\"".to_string());
-    let tpl = r#"
-const to = __TO__;
-let search = page.locator('input[aria-label*="Buscar"], input[aria-label*="Search"]').first();
-if (!(await search.isVisible().catch(() => false))) {
-  await page.reload({ waitUntil: 'domcontentloaded' });
-  search = page.locator('input[aria-label*="Buscar"], input[aria-label*="Search"]').first();
-}
-await search.waitFor({ timeout: 30000 });
-await search.fill(to);
-await page.evaluate(() => new Promise(r => setTimeout(r, 700)));
-const found = await page.evaluate((to) => {
-  const norm = (s) => (s || '').replace(/\s/g, '').toLowerCase();
-  const t = norm(to.replace(/^@/, ''));
-  const row = [...document.querySelectorAll('[role="row"]')].find(r => norm(r.innerText).includes(t));
-  if (!row) return false;
-  row.setAttribute('data-wa-target', '1');
-  return true;
-}, to);
-if (!found) throw new Error('No se encontró el chat de ' + to + ' en los resultados');
-await page.locator('[data-wa-target="1"]').click();
-await page.evaluate(() => { const e = document.querySelector('[data-wa-target="1"]'); if (e) e.removeAttribute('data-wa-target'); });
-const box = page.locator('footer [contenteditable="true"], footer [role="textbox"]').first();
-await box.waitFor({ timeout: 20000 });
-const label = await box.getAttribute('aria-label') || '';
-const token = to.replace(/^@/, '').replace(/\s/g, '');
-const labelNorm = label.replace(/\s/g, '');
-const digitsTok = token.replace(/\D/g, '');
-const ok = labelNorm.toLowerCase().includes(token.toLowerCase()) || (digitsTok.length >= 6 && labelNorm.replace(/\D/g, '').includes(digitsTok));
-if (!ok) throw new Error('El chat abierto no parece ser ' + to + ' (caja: ' + label + ')');
-"#;
-    tpl.replace("__TO__", &to_json)
+    if script.len() > 16000 {
+        // Límite de línea de comandos de Windows: el script grande va por stdin.
+        (ctx.runner_browse_stdin)(
+            &["execute", "--tab", "whatsapp-web", "--file", "-"],
+            script,
+            key,
+        )
+        .map(strip_console)
+    } else {
+        run_browse(
+            ctx,
+            &["execute", "--tab", "whatsapp-web", "--code", script],
+            key,
+        )
+    }
 }
 
 fn script_list_chats() -> &'static str {
@@ -508,7 +511,7 @@ fn script_read_chat(to: &str, n: i64, concise: bool) -> String {
     };
     format!(
         "{}{}",
-        js_open_chat(to),
+        web::js_open_chat(to),
         format_args!(
             r#"
 if (page.waitForTimeout) {{ await page.waitForTimeout(900); }} else {{ await page.evaluate(() => new Promise(r => setTimeout(r, 900))); }}
@@ -540,7 +543,7 @@ console.log('Mensaje enviado y verificado a ' + {to_json});"#,
     };
     format!(
         "{}{}",
-        js_open_chat(to),
+        web::js_open_chat(to),
         format_args!(
             r#"
 const compose = page.locator('footer [contenteditable="true"], footer [role="textbox"]').first();
@@ -614,6 +617,19 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
             | "wa_search_chats"
             | "waweb_read_chat"
             | "waweb_send_text"
+            | "waweb_send_file"
+            | "wa_reply"
+            | "wa_forward"
+            | "wa_delete_message"
+            | "wa_search_in_chat"
+            | "wa_download_media"
+            | "wa_mark_read"
+            | "wa_group_info"
+            | "wa_export_chat"
+            | "waweb_search_messages"
+            | "waweb_reply"
+            | "waweb_mark_read"
+            | "waweb_download_media"
     );
     if needs_to && to.is_empty() {
         return ToolOut::err("Falta el parámetro \"to\" (string no vacío). Ejemplo: {\"to\": \"@contacto\"} o {\"to\": \"3000000000\"}.");
@@ -629,18 +645,46 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         return ToolOut::err("El parámetro \"caption\" no puede empezar por \"-\" (se confundiría con una opción de PowerShell).");
     }
     let text = a.get("text").and_then(Value::as_str).unwrap_or("");
-    if matches!(name, "wa_send_text" | "waweb_send_text") && text.trim().is_empty() {
+    if matches!(
+        name,
+        "wa_send_text" | "waweb_send_text" | "wa_reply" | "waweb_reply"
+    ) && text.trim().is_empty()
+    {
         return ToolOut::err("Falta el parámetro \"text\" (string no vacío). Ejemplo: {\"to\": \"3000000000\", \"text\": \"Hola\", \"dryRun\": true}");
     }
+    let target = a.get("target").and_then(Value::as_str).unwrap_or("");
+    if name == "wa_forward" {
+        if target.trim().is_empty() {
+            return ToolOut::err("Falta el parámetro \"target\" (chat destino del reenvío). Ejemplo: {\"to\": \"@origen\", \"target\": \"@destino\"}.");
+        }
+        if target.starts_with('-') {
+            return ToolOut::err("El parámetro \"target\" no puede empezar por \"-\" (se confundiría con una opción de PowerShell).");
+        }
+    }
+    let query = a.get("query").and_then(Value::as_str).unwrap_or("");
+    if matches!(name, "wa_search_in_chat" | "waweb_search_messages") && query.trim().is_empty() {
+        return ToolOut::err("Falta el parámetro \"query\" (string no vacío). Ejemplo: {\"to\": \"@contacto\", \"query\": \"factura\"}");
+    }
+    if name == "wa_delete_message" && a.get("confirmDelete").and_then(Value::as_bool) != Some(true)
+    {
+        return ToolOut::err(
+            "Falta el parámetro \"confirmDelete\": true (borrar un mensaje es irreversible).",
+        );
+    }
     let file_path = a.get("path").and_then(Value::as_str).unwrap_or("");
-    if name == "wa_send_file" {
+    if matches!(name, "wa_send_file" | "waweb_send_file") {
         if file_path.trim().is_empty() {
             return ToolOut::err("Falta el parámetro \"path\" (ruta absoluta del archivo).");
         }
         if util::is_forbidden_path(file_path) {
             return ToolOut::err("Las rutas UNC o de dispositivo (\\\\servidor, //servidor, \\\\?\\, \\\\.\\) no están permitidas.");
         }
-        if let Err(e) = util::valid_file_path(file_path, 100 * 1024 * 1024) {
+        let max_bytes = if name == "waweb_send_file" {
+            ctx.cfg.waweb_max_file_bytes
+        } else {
+            100 * 1024 * 1024
+        };
+        if let Err(e) = util::valid_file_path(file_path, max_bytes) {
             return ToolOut::err(e);
         }
         if !ctx.cfg.allowed_roots.is_empty() {
@@ -666,7 +710,15 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         }
     }
 
-    let is_send = matches!(name, "wa_send_text" | "wa_send_file" | "waweb_send_text");
+    let is_send = matches!(
+        name,
+        "wa_send_text"
+            | "wa_send_file"
+            | "waweb_send_text"
+            | "waweb_send_file"
+            | "wa_reply"
+            | "waweb_reply"
+    );
     // Serializa todo el ciclo de envío (límites → ejecución → registro): dos llamadas
     // concurrentes no deben saltarse cooldown, límite diario ni idempotencia.
     let _send_guard = if is_send {
@@ -776,11 +828,59 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         "wa_read_chat" => {
             let last = util::clamp_int(a.get("last").and_then(Value::as_i64), 1, 50, 12);
             let n = last.to_string();
+            let scroll = util::clamp_int(a.get("scroll").and_then(Value::as_i64), 0, 50, 0);
+            let sc = scroll.to_string();
             let fmt = response_format(a, ResponseFormat::Concise);
-            match run_wa(ctx, &["read", "-To", to.as_str(), "-Last", n.as_str()], key) {
+            let mut argv = vec!["read", "-To", to.as_str(), "-Last", n.as_str()];
+            if scroll > 0 {
+                argv.push("-Scroll");
+                argv.push(sc.as_str());
+            }
+            match run_wa(ctx, &argv, key) {
                 Ok(text) => ToolOut::ok(app_read_output(&text, &to, last, fmt)),
                 Err(e) => ToolOut::err(e),
             }
+        }
+        "wa_reply" => {
+            let mut argv = vec!["reply", "-To", to.as_str(), "-Text", text];
+            if dry {
+                argv.push("-DryRun");
+            }
+            ToolOut::from_result(run_wa(ctx, &argv, key))
+        }
+        "wa_forward" => ToolOut::from_result(run_wa(
+            ctx,
+            &["forward", "-To", to.as_str(), "-Target", target],
+            key,
+        )),
+        "wa_delete_message" => ToolOut::from_result(run_wa(
+            ctx,
+            &["delete", "-To", to.as_str(), "-ConfirmDelete"],
+            key,
+        )),
+        "wa_search_in_chat" => {
+            let limit = util::clamp_int(a.get("limit").and_then(Value::as_i64), 1, 40, 20);
+            let ls = limit.to_string();
+            ToolOut::from_result(run_wa(
+                ctx,
+                &[
+                    "searchchat",
+                    "-To",
+                    to.as_str(),
+                    "-Text",
+                    query,
+                    "-Limit",
+                    ls.as_str(),
+                ],
+                key,
+            ))
+        }
+        "wa_download_media" => {
+            ToolOut::from_result(run_wa(ctx, &["downloadmedia", "-To", to.as_str()], key))
+        }
+        "wa_mark_read" => ToolOut::from_result(run_wa(ctx, &["markread", "-To", to.as_str()], key)),
+        "wa_group_info" => {
+            ToolOut::from_result(run_wa(ctx, &["groupinfo", "-To", to.as_str()], key))
         }
         "wa_send_text" => {
             let mut argv = vec!["send", "-To", to.as_str(), "-Text", text];
@@ -849,7 +949,12 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                     opts.quiet_hours.end = HourValue::Number(v);
                 }
             }
-            let st = campaign::load_state(&ctx.data_dir.join("campaign-state.json"));
+            let mut st = campaign::load_state(&ctx.data_dir.join("campaign-state.json"));
+            for c in assistant::load_optout(&ctx.data_dir.join("wa-optout.json")) {
+                if !st.opt_out.iter().any(|x| assistant::same_contact(x, &c)) {
+                    st.opt_out.push(c);
+                }
+            }
             let plan = campaign::plan_campaign(&PlanInput {
                 clients,
                 options: opts,
@@ -860,6 +965,234 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
             match serde_json::to_string_pretty(&plan) {
                 Ok(s) => ToolOut::ok(s),
                 Err(e) => ToolOut::err(e.to_string()),
+            }
+        }
+        "wa_copy_generate" => {
+            let o = HumanizeOptions {
+                objetivo: a
+                    .get("objetivo")
+                    .and_then(Value::as_str)
+                    .unwrap_or("general")
+                    .to_string(),
+                nombre: a
+                    .get("nombre")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                tema: a
+                    .get("tema")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                tono: a
+                    .get("tono")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cercano")
+                    .to_string(),
+                idioma: a
+                    .get("idioma")
+                    .and_then(Value::as_str)
+                    .unwrap_or("es")
+                    .to_string(),
+                max_chars: util::clamp_int(a.get("maxChars").and_then(Value::as_i64), 60, 1000, 320)
+                    as usize,
+                n: util::clamp_int(a.get("n").and_then(Value::as_i64), 1, 10, 3) as usize,
+                seed: None,
+            };
+            let generated = assistant::copy_generate(&o);
+            if generated["count"].as_u64().unwrap_or(0) == 0 {
+                ToolOut::err("No se pudo generar copy limpio con esos datos. Cambia el tema o el tono y reintenta.")
+            } else {
+                ToolOut::ok(serde_json::to_string_pretty(&generated).unwrap_or_default())
+            }
+        }
+        "wa_export_chat" => {
+            let last = util::clamp_int(a.get("last").and_then(Value::as_i64), 1, 50, 12);
+            let format_raw = a.get("format").and_then(Value::as_str).unwrap_or("md");
+            let Some(fmt) = assistant::ExportFormat::parse(format_raw) else {
+                return ToolOut::err(format!(
+                    "Formato inválido: \"{format_raw}\". Usa txt, md o json."
+                ));
+            };
+            let scroll = util::clamp_int(a.get("scroll").and_then(Value::as_i64), 0, 50, 0);
+            let n = last.to_string();
+            let sc = scroll.to_string();
+            let mut argv = vec!["read", "-To", to.as_str(), "-Last", n.as_str()];
+            if scroll > 0 {
+                argv.push("-Scroll");
+                argv.push(sc.as_str());
+            }
+            match run_wa(ctx, &argv, key) {
+                Ok(content) => {
+                    let now = DateTime::now();
+                    let body = assistant::export_body(&to, last, fmt, &content, &now.to_iso_utc());
+                    let dir = ctx.data_dir.join("exports");
+                    let file = dir.join(assistant::export_file_name(
+                        &to,
+                        now.local_parts(),
+                        fmt.ext(),
+                    ));
+                    if let Err(e) = std::fs::create_dir_all(&dir) {
+                        return ToolOut::err(format!("No se pudo crear {}: {e}", dir.display()));
+                    }
+                    match std::fs::write(&file, body) {
+                        Ok(_) => ToolOut::ok(format!(
+                            "Chat exportado ({} mensajes, {}): {}",
+                            last,
+                            fmt.ext(),
+                            file.display()
+                        )),
+                        Err(e) => {
+                            ToolOut::err(format!("No se pudo escribir {}: {e}", file.display()))
+                        }
+                    }
+                }
+                Err(e) => ToolOut::err(e),
+            }
+        }
+        "wa_contact_lookup" => match run_wa(ctx, &["search", "-To", query], key) {
+            Ok(found) => {
+                let opted = assistant::is_opted_out(&ctx.data_dir.join("wa-optout.json"), query);
+                let body = if found.trim().is_empty() {
+                    "(sin coincidencias)".to_string()
+                } else {
+                    found.trim_end().to_string()
+                };
+                ToolOut::ok(format!(
+                    "{body}\n--- \nopt-out: {}",
+                    if opted { "sí (no contactar)" } else { "no" }
+                ))
+            }
+            Err(e) => ToolOut::err(e),
+        },
+        "wa_optout_add" => {
+            let contact = a.get("contact").and_then(Value::as_str).unwrap_or("");
+            match assistant::optout_add(&ctx.data_dir.join("wa-optout.json"), contact) {
+                Ok(v) => ToolOut::ok(serde_json::to_string_pretty(&v).unwrap_or_default()),
+                Err(e) => ToolOut::err(e),
+            }
+        }
+        "wa_optout_list" => {
+            let list = assistant::load_optout(&ctx.data_dir.join("wa-optout.json"));
+            let v = json!({ "total": list.len(), "contacts": list });
+            ToolOut::ok(serde_json::to_string_pretty(&v).unwrap_or_default())
+        }
+        "wa_templates_save" => {
+            let name = a.get("name").and_then(Value::as_str).unwrap_or("");
+            let tpl_text = a.get("text").and_then(Value::as_str).unwrap_or("");
+            match assistant::templates_save(&ctx.data_dir.join("wa-templates.json"), name, tpl_text)
+            {
+                Ok(v) => ToolOut::ok(serde_json::to_string_pretty(&v).unwrap_or_default()),
+                Err(e) => ToolOut::err(e),
+            }
+        }
+        "wa_templates_list" => {
+            match assistant::templates_list(&ctx.data_dir.join("wa-templates.json")) {
+                Ok(list) => {
+                    let v = json!({ "total": list.len(), "templates": list });
+                    ToolOut::ok(serde_json::to_string_pretty(&v).unwrap_or_default())
+                }
+                Err(e) => ToolOut::err(e),
+            }
+        }
+        "wa_config_get" => match assistant::config_get(&crate::config::config_path()) {
+            Ok(v) => ToolOut::ok(serde_json::to_string_pretty(&v).unwrap_or_default()),
+            Err(e) => ToolOut::err(e),
+        },
+        "wa_config_set" => {
+            let cfg_key = a.get("key").and_then(Value::as_str).unwrap_or("");
+            let cfg_value = a.get("value").cloned().unwrap_or(Value::Null);
+            match assistant::config_set(&crate::config::config_path(), cfg_key, cfg_value) {
+                Ok(v) => ToolOut::ok(format!(
+                    "{}\nNota: los cambios aplican al reiniciar el servidor MCP.",
+                    serde_json::to_string_pretty(&v).unwrap_or_default()
+                )),
+                Err(e) => ToolOut::err(e),
+            }
+        }
+        "wa_audit_tail" => {
+            let n = util::clamp_int(a.get("lines").and_then(Value::as_i64), 1, 500, 20) as usize;
+            let file = ctx.data_dir.join("whatsapp-mcp-audit.jsonl");
+            match std::fs::read_to_string(&file) {
+                Ok(txt) => {
+                    let all: Vec<&str> = txt.lines().filter(|l| !l.trim().is_empty()).collect();
+                    if all.is_empty() {
+                        ToolOut::ok("(auditoría vacía)")
+                    } else {
+                        let start = all.len().saturating_sub(n);
+                        ToolOut::ok(all[start..].join("\n"))
+                    }
+                }
+                Err(_) => ToolOut::ok("(sin auditoría todavía)"),
+            }
+        }
+        "wa_idem_clear" => {
+            let mut removed = 0usize;
+            if let Ok(mut st) = ctx.state.lock() {
+                removed = st.idem.len();
+                st.idem.clear();
+                state::save_to(&ctx.data_dir, &st);
+            }
+            ToolOut::ok(format!("{removed} clave(s) de idempotencia borradas."))
+        }
+        "wa_health" => {
+            let app = run_wa(ctx, &["status"], key);
+            let browse = run_browse(ctx, &["status", "--json"], key);
+            let (ok, report) = assistant::health_report(assistant::HealthChecks {
+                version: crate::mcp::VERSION,
+                app,
+                browse,
+                config_path: &crate::config::config_path(),
+                data_dir: &ctx.data_dir,
+            });
+            let text_out = serde_json::to_string_pretty(&report).unwrap_or_default();
+            if ok {
+                ToolOut::ok(text_out)
+            } else {
+                ToolOut {
+                    is_error: true,
+                    text: text_out,
+                    code: Some("WA_HEALTH_DEGRADED".to_string()),
+                    extra: None,
+                }
+            }
+        }
+        "wa_unread_summary" => {
+            match run_wa(ctx, &["chats", "-Limit", "100", "-Offset", "0"], key) {
+                Ok(chats_text) => ToolOut::ok(assistant::unread_summary_text(
+                    &assistant::parse_unread_chats(&chats_text),
+                )),
+                Err(e) => ToolOut::err(e),
+            }
+        }
+        "wa_campaign_apply" => {
+            let plan_file = a.get("planFile").and_then(Value::as_str).unwrap_or("");
+            if plan_file.trim().is_empty() {
+                return ToolOut::err(
+                    "Falta el parámetro \"planFile\" (ruta absoluta del JSON del plan).",
+                );
+            }
+            if util::is_forbidden_path(plan_file) {
+                return ToolOut::err(
+                    "Las rutas UNC o de dispositivo (\\\\servidor, //servidor, \\\\?\\, \\\\.\\) no están permitidas.",
+                );
+            }
+            if let Err(e) = util::valid_file_path(plan_file, 10 * 1024 * 1024) {
+                return ToolOut::err(e);
+            }
+            let plan_txt = match std::fs::read_to_string(plan_file) {
+                Ok(t) => t,
+                Err(e) => return ToolOut::err(format!("No se pudo leer {plan_file}: {e}")),
+            };
+            let plan: Value = match serde_json::from_str(&plan_txt) {
+                Ok(v) => v,
+                Err(e) => {
+                    return ToolOut::err(format!("Plan de campaña inválido: JSON ilegible: {e}"))
+                }
+            };
+            match assistant::campaign_apply(&ctx.data_dir.join("campaign-state.json"), &plan) {
+                Ok(v) => ToolOut::ok(serde_json::to_string_pretty(&v).unwrap_or_default()),
+                Err(e) => ToolOut::err(e),
             }
         }
         "waweb_open" => match ensure_tab(ctx, key) {
@@ -879,11 +1212,122 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         "waweb_send_text" => {
             ToolOut::from_result(run_web(ctx, &script_send_text(&to, text, dry), key))
         }
+        "waweb_status" => {
+            let st = run_browse(ctx, &["status", "--json"], key);
+            let tabs_res = run_browse(ctx, &["tabs"], key);
+            let tabs = tabs_res
+                .as_ref()
+                .map(|t| web::parse_browse_tabs(t))
+                .unwrap_or_default();
+            let wa = web::pick_wa_tab(&tabs, "web.whatsapp.com");
+            let browser = match &st {
+                Ok(txt) => serde_json::from_str::<Value>(txt).unwrap_or_else(|_| json!(txt.trim())),
+                Err(e) => json!(e),
+            };
+            let report = json!({
+                "navegador": browser,
+                "pestana": wa.map(|t| json!({ "id": t.id, "url": t.url, "titulo": t.title, "ocupada": t.busy })),
+                "pestanasListadas": tabs.len()
+            });
+            ToolOut::ok(serde_json::to_string_pretty(&report).unwrap_or_default())
+        }
+        "waweb_search_messages" => {
+            let limit = util::clamp_int(a.get("limit").and_then(Value::as_i64), 1, 100, 20);
+            let fmt = response_format(a, ResponseFormat::Detailed);
+            match run_web(ctx, &web::script_search_messages(&to, query, limit), key) {
+                Ok(text_out) => {
+                    if fmt == ResponseFormat::Concise {
+                        match serde_json::from_str::<Value>(&text_out) {
+                            Ok(v) => ToolOut::ok(web::format_search_text(&v)),
+                            Err(_) => ToolOut::ok(text_out),
+                        }
+                    } else {
+                        ToolOut::ok(text_out)
+                    }
+                }
+                Err(e) => ToolOut::err(e),
+            }
+        }
+        "waweb_send_file" => {
+            let caption = a.get("caption").and_then(Value::as_str).unwrap_or("");
+            let bytes = match std::fs::read(file_path) {
+                Ok(b) => b,
+                Err(e) => return ToolOut::err(format!("No se pudo leer el archivo: {e}")),
+            };
+            let name = std::path::Path::new(file_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("adjunto");
+            let script = web::script_send_file(
+                &to,
+                name,
+                web::mime_type_for(name),
+                &web::base64_encode(&bytes),
+                caption,
+                dry,
+            );
+            ToolOut::from_result(run_web(ctx, &script, key))
+        }
+        "waweb_reply" => {
+            let quote = a.get("quote").and_then(Value::as_str).unwrap_or("");
+            ToolOut::from_result(run_web(ctx, &web::script_reply(&to, text, quote, dry), key))
+        }
+        "waweb_mark_read" => ToolOut::from_result(run_web(ctx, &web::script_mark_read(&to), key)),
+        "waweb_download_media" => {
+            let match_text = a.get("match").and_then(Value::as_str).unwrap_or("");
+            let last = util::clamp_int(a.get("last").and_then(Value::as_i64), 1, 100, 20);
+            ToolOut::from_result(run_web(
+                ctx,
+                &web::script_download_media(&to, match_text, last),
+                key,
+            ))
+        }
+        "waweb_export_contacts" => {
+            let limit = util::clamp_int(a.get("limit").and_then(Value::as_i64), 1, 5000, 500);
+            match run_web(ctx, web::script_export_contacts(), key) {
+                Ok(text_out) => {
+                    let rows: Vec<Value> = serde_json::from_str::<Value>(&text_out)
+                        .ok()
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(limit as usize)
+                        .collect();
+                    let dir = if a.get("outputDir").and_then(Value::as_str) == Some("media") {
+                        crate::config::root_dir().join("media")
+                    } else {
+                        ctx.data_dir.clone()
+                    };
+                    let file = dir.join(format!(
+                        "contacts-{}.csv",
+                        assistant::compact_timestamp(DateTime::now().local_parts())
+                    ));
+                    if let Err(e) = std::fs::create_dir_all(&dir) {
+                        return ToolOut::err(format!("No se pudo crear {}: {e}", dir.display()));
+                    }
+                    let csv = format!(
+                        "\u{feff}{}",
+                        assistant::to_csv(&rows, &["id", "name", "phone"])
+                    );
+                    match std::fs::write(&file, csv) {
+                        Ok(_) => ToolOut::ok(format!(
+                            "Contactos exportados: {} → {}",
+                            rows.len(),
+                            file.display()
+                        )),
+                        Err(e) => {
+                            ToolOut::err(format!("No se pudo escribir {}: {e}", file.display()))
+                        }
+                    }
+                }
+                Err(e) => ToolOut::err(e),
+            }
+        }
         other => ToolOut::err(format!("Herramienta no implementada en Rust: {other}")),
     };
 
     // Verificación post-envío (solo app): nunca afecta a la contabilidad del envío.
-    if !out.is_error && name == "wa_send_text" && !dry {
+    if !out.is_error && matches!(name, "wa_send_text" | "wa_reply") && !dry {
         let chk = run_wa(ctx, &["read", "-To", to.as_str(), "-Last", "3"], key);
         let norm = |s: &str| {
             s.split_whitespace()
@@ -906,12 +1350,32 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
     if is_send && !dry {
         idem_store(ctx, idem_key, &out);
     }
-    if is_send {
+    let audit_action = is_send
+        || matches!(
+            name,
+            "wa_forward"
+                | "wa_delete_message"
+                | "wa_download_media"
+                | "wa_mark_read"
+                | "wa_export_chat"
+                | "wa_optout_add"
+                | "wa_templates_save"
+                | "wa_config_set"
+                | "wa_idem_clear"
+                | "wa_campaign_apply"
+                | "waweb_export_contacts"
+                | "waweb_mark_read"
+                | "waweb_download_media"
+        );
+    if audit_action {
         audit(
             ctx,
             json!({
                 "tool": name,
                 "to": to,
+                "target": a.get("target"),
+                "query": a.get("query"),
+                "key": a.get("key"),
                 "path": a.get("path"),
                 "caption": a.get("caption"),
                 "dryRun": dry,
@@ -982,6 +1446,15 @@ mod tests {
     }
 
     fn test_ctx(dir: &std::path::Path, wa: Runner, br: Runner) -> Ctx {
+        test_ctx_full(
+            dir,
+            wa,
+            br,
+            Arc::new(|_args, _input, _key| Ok("ok".to_string())),
+        )
+    }
+
+    fn test_ctx_full(dir: &std::path::Path, wa: Runner, br: Runner, stdin: RunnerStdin) -> Ctx {
         let cfg = Config {
             min_send_interval_ms: 0,
             ..Config::default()
@@ -997,6 +1470,7 @@ mod tests {
             data_dir: dir.to_path_buf(),
             runner_wa: wa,
             runner_browse: br,
+            runner_browse_stdin: stdin,
             metrics: Arc::new(MetricsLog::load(dir.join("wa-metrics.json"))),
         }
     }
@@ -1380,6 +1854,544 @@ mod tests {
         let summary: Value = serde_json::from_str(&out.text).unwrap();
         assert_eq!(summary["totalCalls"], 0);
         assert_eq!(summary["ringBuffer"]["capacity"], crate::metrics::CAPACITY);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reply_pasa_por_el_gate_y_registra_el_envio() {
+        let dir = temp_dir("reply-gate");
+        let calls = calls_log();
+        let ctx = test_ctx(
+            &dir,
+            recording_runner(calls.clone()),
+            recording_runner(calls_log()),
+        );
+        let base = json!({ "to": "3001112233", "text": "hola" });
+
+        let blocked = dispatch(&ctx, "wa_reply", &base, "k1");
+        assert!(blocked.is_error);
+        assert!(blocked.text.contains("dryRun"));
+        assert!(calls.lock().unwrap().is_empty(), "no debe ejecutar nada");
+
+        let mut dry = base.clone();
+        dry["dryRun"] = json!(true);
+        let out = dispatch(&ctx, "wa_reply", &dry, "k2");
+        assert!(!out.is_error, "{}", out.text);
+        let used = calls.lock().unwrap()[0].clone();
+        assert_eq!(used[0], "reply");
+        assert!(used.contains(&"-DryRun".to_string()));
+        assert!(
+            ctx.state.lock().unwrap().contacts.is_empty(),
+            "dryRun no registra envío"
+        );
+
+        let mut confirmed = base.clone();
+        confirmed["confirm"] = json!(true);
+        let out = dispatch(&ctx, "wa_reply", &confirmed, "k3");
+        assert!(!out.is_error, "{}", out.text);
+        let log = calls.lock().unwrap().clone();
+        assert!(log
+            .iter()
+            .any(|c| c[0] == "reply" && !c.contains(&"-DryRun".to_string())));
+        assert!(
+            log.iter().any(|c| c[0] == "read"),
+            "verifica leyendo el chat"
+        );
+        assert_eq!(
+            ctx.state
+                .lock()
+                .unwrap()
+                .contacts
+                .get("3001112233")
+                .unwrap()
+                .count,
+            1
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn herramientas_de_app_mapean_a_wa_ps1() {
+        let dir = temp_dir("app-tools");
+        let calls = calls_log();
+        let ctx = test_ctx(
+            &dir,
+            recording_runner(calls.clone()),
+            recording_runner(calls_log()),
+        );
+
+        assert!(
+            !dispatch(
+                &ctx,
+                "wa_forward",
+                &json!({"to":"3001112233","target":"@destino"}),
+                "k1"
+            )
+            .is_error
+        );
+        let sin_confirmar = dispatch(&ctx, "wa_delete_message", &json!({"to":"3001112233"}), "k2");
+        assert!(sin_confirmar.is_error);
+        assert!(sin_confirmar.text.contains("confirmDelete"));
+        assert!(
+            !dispatch(
+                &ctx,
+                "wa_delete_message",
+                &json!({"to":"3001112233","confirmDelete":true}),
+                "k3"
+            )
+            .is_error
+        );
+        assert!(
+            !dispatch(
+                &ctx,
+                "wa_search_in_chat",
+                &json!({"to":"3001112233","query":"factura","limit":5}),
+                "k4"
+            )
+            .is_error
+        );
+        assert!(!dispatch(&ctx, "wa_download_media", &json!({"to":"3001112233"}), "k5").is_error);
+        assert!(!dispatch(&ctx, "wa_mark_read", &json!({"to":"3001112233"}), "k6").is_error);
+        assert!(!dispatch(&ctx, "wa_group_info", &json!({"to":"@grupo"}), "k7").is_error);
+        assert!(
+            !dispatch(
+                &ctx,
+                "wa_read_chat",
+                &json!({"to":"3001112233","scroll":2}),
+                "k8"
+            )
+            .is_error
+        );
+
+        let log: Vec<String> = calls.lock().unwrap().iter().map(|c| c.join(" ")).collect();
+        let has = |s: &str| log.iter().any(|l| l == s);
+        assert!(has("forward -To 3001112233 -Target @destino"), "{log:?}");
+        assert!(has("delete -To 3001112233 -ConfirmDelete"), "{log:?}");
+        assert!(
+            has("searchchat -To 3001112233 -Text factura -Limit 5"),
+            "{log:?}"
+        );
+        assert!(has("downloadmedia -To 3001112233"), "{log:?}");
+        assert!(has("markread -To 3001112233"), "{log:?}");
+        assert!(has("groupinfo -To @grupo"), "{log:?}");
+        assert!(
+            log.iter()
+                .any(|l| l.starts_with("read -To 3001112233") && l.contains("-Scroll 2")),
+            "{log:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_chat_escribe_en_exports() {
+        let dir = temp_dir("export");
+        let runner: Runner = Arc::new(|_args, _key| Ok("Ana: hola\nBeto: qué más".to_string()));
+        let ctx = test_ctx(&dir, runner, recording_runner(calls_log()));
+
+        let out = dispatch(
+            &ctx,
+            "wa_export_chat",
+            &json!({"to":"3001112233","last":2,"format":"json"}),
+            "k1",
+        );
+        assert!(!out.is_error, "{}", out.text);
+        let exports = dir.join("exports");
+        let path = std::fs::read_dir(&exports)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(path.to_string_lossy().ends_with(".json"), "{path:?}");
+        let data: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(data["to"], "3001112233");
+        assert_eq!(data["messages"].as_array().unwrap().len(), 2);
+
+        let bad = dispatch(
+            &ctx,
+            "wa_export_chat",
+            &json!({"to":"3001112233","format":"pdf"}),
+            "k2",
+        );
+        assert!(bad.is_error);
+        assert!(bad.text.contains("Formato inválido"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn contact_lookup_marca_optout() {
+        let dir = temp_dir("lookup");
+        assistant::optout_add(&dir.join("wa-optout.json"), "3001112233").unwrap();
+        let calls = calls_log();
+        let runner: Runner = {
+            let calls = calls.clone();
+            Arc::new(move |args, _key| {
+                calls
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| s.to_string()).collect());
+                Ok("Ana 4:15 PM hola".to_string())
+            })
+        };
+        let ctx = test_ctx(&dir, runner, recording_runner(calls_log()));
+        let out = dispatch(
+            &ctx,
+            "wa_contact_lookup",
+            &json!({"query":"3001112233"}),
+            "k1",
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains("opt-out: sí"));
+        assert!(out.text.contains("Ana 4:15 PM hola"));
+        assert_eq!(calls.lock().unwrap()[0].join(" "), "search -To 3001112233");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn optout_templates_auditoria_e_idem_por_dispatch() {
+        let dir = temp_dir("assistant-state");
+        let ctx = test_ctx(
+            &dir,
+            recording_runner(calls_log()),
+            recording_runner(calls_log()),
+        );
+
+        assert!(
+            !dispatch(
+                &ctx,
+                "wa_optout_add",
+                &json!({"contact":"+57 300 111 2233"}),
+                "k1"
+            )
+            .is_error
+        );
+        let list = dispatch(&ctx, "wa_optout_list", &json!({}), "k2");
+        assert!(list.text.contains("3001112233"));
+        assert!(list.text.contains("\"total\": 1"));
+
+        assert!(
+            !dispatch(
+                &ctx,
+                "wa_templates_save",
+                &json!({"name":"bienvenida","text":"Hola {nombre}"}),
+                "k3"
+            )
+            .is_error
+        );
+        let tpl = dispatch(&ctx, "wa_templates_list", &json!({}), "k4");
+        assert!(tpl.text.contains("bienvenida"));
+
+        std::fs::write(
+            dir.join("whatsapp-mcp-audit.jsonl"),
+            "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n",
+        )
+        .unwrap();
+        let tail = dispatch(&ctx, "wa_audit_tail", &json!({"lines":2}), "k5");
+        assert!(!tail.text.contains("{\"a\":1}"));
+        assert!(tail.text.contains("{\"b\":2}") && tail.text.contains("{\"c\":3}"));
+
+        ctx.state.lock().unwrap().idem.insert(
+            "x".into(),
+            IdemEntry {
+                ts: state::now_ms(),
+                is_error: false,
+                text: String::new(),
+                pending: false,
+            },
+        );
+        let clear = dispatch(&ctx, "wa_idem_clear", &json!({}), "k6");
+        assert!(clear.text.contains("1 clave"));
+        assert!(ctx.state.lock().unwrap().idem.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unread_summary_usa_chats() {
+        let dir = temp_dir("unread");
+        let calls = calls_log();
+        let runner: Runner = {
+            let calls = calls.clone();
+            Arc::new(move |args, _key| {
+                calls
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| s.to_string()).collect());
+                Ok("2 unread messages Ana 9:05 AM hola\nBeto 10:00 AM sin leer".to_string())
+            })
+        };
+        let ctx = test_ctx(&dir, runner, recording_runner(calls_log()));
+        let out = dispatch(&ctx, "wa_unread_summary", &json!({}), "k1");
+        assert!(!out.is_error);
+        assert!(out.text.contains("1 chat(s)"));
+        assert!(out.text.contains("- (2) Ana 9:05 AM hola"));
+        assert_eq!(
+            calls.lock().unwrap()[0].join(" "),
+            "chats -Limit 100 -Offset 0"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn health_combina_canales_config_y_auditoria() {
+        let dir = temp_dir("health-dispatch");
+        let ctx = test_ctx(
+            &dir,
+            recording_runner(calls_log()),
+            recording_runner(calls_log()),
+        );
+        let out = dispatch(&ctx, "wa_health", &json!({}), "k1");
+        assert!(!out.is_error, "{}", out.text);
+        let report: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["app"]["ok"], true);
+        assert_eq!(report["browse"]["ok"], true);
+        assert!(report["version"].as_str().unwrap().len() > 3);
+        assert_eq!(report["audit"]["ok"], true);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn campaign_apply_marca_el_plan_en_campaign_state() {
+        let dir = temp_dir("campaign-apply-dispatch");
+        let plan_path = dir.join("plan.json");
+        std::fs::write(
+            &plan_path,
+            r#"{"queue":[{"contact":"3001112233","scheduledAt":"2026-01-15T14:00:00.000Z"}]}"#,
+        )
+        .unwrap();
+        let ctx = test_ctx(
+            &dir,
+            recording_runner(calls_log()),
+            recording_runner(calls_log()),
+        );
+        let out = dispatch(
+            &ctx,
+            "wa_campaign_apply",
+            &json!({"planFile": plan_path.to_string_lossy()}),
+            "k1",
+        );
+        assert!(!out.is_error, "{}", out.text);
+        let st = crate::campaign::load_state(&dir.join("campaign-state.json"));
+        assert!(st.contacts.contains_key("3001112233"));
+
+        let missing = dispatch(
+            &ctx,
+            "wa_campaign_apply",
+            &json!({"planFile": dir.join("nope.json").to_string_lossy()}),
+            "k2",
+        );
+        assert!(missing.is_error);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn optout_bloquea_envios_reales() {
+        let dir = temp_dir("optout-send");
+        assistant::optout_add(&dir.join("wa-optout.json"), "3001112233").unwrap();
+        let calls = calls_log();
+        let ctx = test_ctx(
+            &dir,
+            recording_runner(calls.clone()),
+            recording_runner(calls_log()),
+        );
+        let out = dispatch(
+            &ctx,
+            "wa_send_text",
+            &json!({"to":"3001112233","text":"hola","confirm":true}),
+            "k1",
+        );
+        assert!(out.is_error);
+        assert!(out.text.contains("opt-out"));
+        assert!(calls.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn campaign_plan_respeta_optout_externo() {
+        let dir = temp_dir("campaign-optout");
+        assistant::optout_add(&dir.join("wa-optout.json"), "3001112233").unwrap();
+        let ctx = test_ctx(
+            &dir,
+            recording_runner(calls_log()),
+            recording_runner(calls_log()),
+        );
+        let out = dispatch(
+            &ctx,
+            "wa_campaign_plan",
+            &json!({
+                "clients": [{"name":"Ana","contact":"3001112233","lastInboundAt":"2025-12-01T10:00:00.000Z"}],
+                "quietHours": {"enabled": false}
+            }),
+            "k1",
+        );
+        assert!(!out.is_error, "{}", out.text);
+        let plan: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(plan["queue"].as_array().unwrap().len(), 0);
+        assert!(plan["rejected"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("opt-out"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn web_status_parsea_navegador_y_pestana() {
+        let dir = temp_dir("web-status");
+        let browse: Runner = Arc::new(|args, _key| {
+            if args.first() == Some(&"tabs") {
+                Ok("whatsapp-web https://web.whatsapp.com/ WhatsApp Web".to_string())
+            } else {
+                Ok("{\"connected\":true}".to_string())
+            }
+        });
+        let ctx = test_ctx(&dir, recording_runner(calls_log()), browse);
+        let out = dispatch(&ctx, "waweb_status", &json!({}), "k1");
+        assert!(!out.is_error, "{}", out.text);
+        let v: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(v["navegador"]["connected"], true);
+        assert_eq!(v["pestana"]["id"], "whatsapp-web");
+        assert_eq!(v["pestanasListadas"], 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn web_export_contacts_escribe_csv() {
+        let dir = temp_dir("web-contacts");
+        let browse: Runner = Arc::new(|args, _key| {
+            if args.first() == Some(&"tabs") {
+                return Ok("tabs ok".to_string());
+            }
+            Ok("Console:\n[{\"id\":\"1\",\"name\":\"Ana, la jefa\",\"phone\":\"300\"},{\"id\":\"2\",\"name\":\"Beto\",\"phone\":\"301\"}]".to_string())
+        });
+        let ctx = test_ctx(&dir, recording_runner(calls_log()), browse);
+        let out = dispatch(&ctx, "waweb_export_contacts", &json!({"limit": 1}), "k1");
+        assert!(!out.is_error, "{}", out.text);
+        let csv_path = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("csv"))
+            .expect("csv escrito");
+        let csv = std::fs::read_to_string(csv_path).unwrap();
+        assert!(csv.starts_with('\u{feff}'));
+        assert!(csv.contains("id,name,phone"));
+        assert!(csv.contains("\"Ana, la jefa\""));
+        assert!(!csv.contains("Beto"), "limit 1 recorta");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn web_search_messages_concise() {
+        let dir = temp_dir("web-search");
+        let browse: Runner = Arc::new(|args, _key| {
+            if args.first() == Some(&"tabs") {
+                return Ok("ok".to_string());
+            }
+            Ok("Console:\n{\"consulta\":\"factura\",\"total\":1,\"coincidencias\":[{\"texto\":\"factura 42\",\"antes\":\"\",\"despues\":\"\"}]}".to_string())
+        });
+        let ctx = test_ctx(&dir, recording_runner(calls_log()), browse);
+        let out = dispatch(
+            &ctx,
+            "waweb_search_messages",
+            &json!({"to":"3001112233","query":"factura","response_format":"concise"}),
+            "k1",
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains("1 coincidencia(s) para \"factura\""));
+        assert!(out.text.contains("1. factura 42"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn web_send_file_usa_stdin_para_archivos_grandes() {
+        let dir = temp_dir("web-send-file");
+        let big = dir.join("big.bin");
+        std::fs::write(&big, vec![7u8; 20000]).unwrap();
+        let small = dir.join("small.txt");
+        std::fs::write(&small, b"hola").unwrap();
+
+        let stdin_calls = Arc::new(Mutex::new(Vec::<(Vec<String>, usize)>::new()));
+        let stdin: RunnerStdin = {
+            let stdin_calls = stdin_calls.clone();
+            Arc::new(move |args, input, _key| {
+                stdin_calls
+                    .lock()
+                    .unwrap()
+                    .push((args.iter().map(|s| s.to_string()).collect(), input.len()));
+                Ok("ok".to_string())
+            })
+        };
+        let browse_calls = calls_log();
+        let ctx = test_ctx_full(
+            &dir,
+            recording_runner(calls_log()),
+            recording_runner(browse_calls.clone()),
+            stdin,
+        );
+
+        let out = dispatch(
+            &ctx,
+            "waweb_send_file",
+            &json!({"to":"3001112233","path":big.to_string_lossy(),"dryRun":true}),
+            "k1",
+        );
+        assert!(!out.is_error, "{}", out.text);
+        {
+            let sc = stdin_calls.lock().unwrap();
+            assert_eq!(sc.len(), 1);
+            assert_eq!(sc[0].0.join(" "), "execute --tab whatsapp-web --file -");
+            assert!(sc[0].1 > 16000);
+        }
+        assert!(browse_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.first().map(|s| s == "tabs").unwrap_or(false)));
+        assert!(
+            !browse_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.first().map(|s| s == "execute").unwrap_or(false)),
+            "el script grande no va por --code"
+        );
+
+        let out = dispatch(
+            &ctx,
+            "waweb_send_file",
+            &json!({"to":"3001112233","path":small.to_string_lossy(),"dryRun":true}),
+            "k2",
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert!(browse_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.first().map(|s| s == "execute").unwrap_or(false)));
+        assert_eq!(
+            stdin_calls.lock().unwrap().len(),
+            1,
+            "el pequeño sigue por --code"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn web_reply_pasa_por_el_gate() {
+        let dir = temp_dir("web-reply");
+        let ctx = test_ctx(
+            &dir,
+            recording_runner(calls_log()),
+            recording_runner(calls_log()),
+        );
+        let base = json!({"to":"3001112233","text":"hola"});
+        let blocked = dispatch(&ctx, "waweb_reply", &base, "k1");
+        assert!(blocked.is_error);
+        assert!(blocked.text.contains("dryRun"));
+        let mut dry = base;
+        dry["dryRun"] = json!(true);
+        let out = dispatch(&ctx, "waweb_reply", &dry, "k2");
+        assert!(!out.is_error, "{}", out.text);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

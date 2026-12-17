@@ -83,21 +83,42 @@ pub fn browse_bin() -> Option<PathBuf> {
 }
 
 /// Ejecuta un comando, registra su PID bajo `key` y aplica timeout.
-pub fn run(
+pub fn run(cmd: Command, timeout: Duration, key: &str, reg: &Registry) -> Result<String, String> {
+    run_with_input(cmd, timeout, key, reg, None)
+}
+
+/// Como [`run`], pero puede alimentar `input` por stdin (scripts largos del
+/// navegador que no caben en la línea de comandos: `browse execute --file -`).
+pub fn run_with_input(
     mut cmd: Command,
     timeout: Duration,
     key: &str,
     reg: &Registry,
+    input: Option<&str>,
 ) -> Result<String, String> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("No se pudo iniciar el proceso: {e}"))?;
     let pid = child.id();
     if let Ok(mut m) = reg.lock() {
         m.insert(key.to_string(), pid);
+    }
+
+    // El stdin se escribe en otro hilo: si el hijo no consume, no bloquea el timeout.
+    if let Some(data) = input {
+        if let Some(mut si) = child.stdin.take() {
+            let data = data.to_string();
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = si.write_all(data.as_bytes());
+            });
+        }
     }
 
     // Lectores en hilos que envían la salida por canal (nunca se bloquea el hilo principal).
@@ -188,6 +209,24 @@ mod tests {
         assert!(aviso.contains("80"));
         assert!(aviso.contains("timeout"));
         assert!(slow_warning(Duration::from_millis(10), Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn stdin_se_escribe_al_proceso() {
+        let reg = new_registry();
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "findstr", "hola"]);
+        let out = run_with_input(
+            cmd,
+            Duration::from_secs(20),
+            "req-stdin",
+            &reg,
+            Some("hola mundo\nadios\n"),
+        )
+        .expect("findstr debe terminar bien");
+        assert!(out.contains("hola mundo"), "salida: {out}");
+        assert!(!out.contains("adios"), "solo pasa la línea que coincide");
+        assert!(reg.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -21,6 +21,10 @@ fn to_param() -> Value {
     json!({ "type": "string", "description": "Contacto o número, p.ej. \"@contacto\" o \"+57 300 000 0000\"" })
 }
 
+fn target_param() -> Value {
+    json!({ "type": "string", "description": "Chat destino del reenvío (contacto, número o grupo)" })
+}
+
 fn send_extra() -> Value {
     json!({
         "dryRun": { "type": "boolean", "description": "Si es true, escribe el texto/adjunta el archivo y lo descarta sin enviar (recomendado primero)" },
@@ -31,6 +35,10 @@ fn send_extra() -> Value {
 
 fn response_format_param() -> Value {
     json!({ "type": "string", "enum": ["concise", "detailed"], "description": "concise = solo el texto de los mensajes; detailed = texto + metadatos (remitente/hora o resumen)" })
+}
+
+fn scroll_param() -> Value {
+    json!({ "type": "integer", "minimum": 0, "maximum": 50, "description": "Sube N páginas de historial antes de leer (default 0)" })
 }
 
 fn tool(
@@ -79,10 +87,11 @@ fn build_tools() -> Vec<Value> {
             json!({ "type": "object", "properties": { "to": to_param() }, "required": ["to"], "additionalProperties": false }), true, false),
         tool("wa_open_chat", "Abrir chat", "Abre el chat de un contacto o número en WhatsApp y verifica que sea el destinatario correcto.",
             json!({ "type": "object", "properties": { "to": to_param() }, "required": ["to"], "additionalProperties": false }), false, false),
-        tool("wa_read_chat", "Leer chat", "Abre un chat y devuelve sus últimos mensajes visibles con hora y estado de entrega. Solo lectura. response_format: concise (solo texto, default) o detailed (texto + metadatos).",
+        tool("wa_read_chat", "Leer chat", "Abre un chat y devuelve sus últimos mensajes visibles con hora y estado de entrega. Solo lectura. response_format: concise (solo texto, default) o detailed (texto + metadatos). scroll sube historial.",
             json!({ "type": "object", "properties": {
                 "to": to_param(),
                 "last": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Cuántos mensajes devolver (default 12, máximo 50)" },
+                "scroll": scroll_param(),
                 "response_format": response_format_param()
             }, "required": ["to"], "additionalProperties": false }), true, false),
         tool("wa_send_text", "Enviar mensaje", "Envía un mensaje de texto en un chat de WhatsApp. Acción real e irreversible: primero dryRun:true para revisar; para enviar pasa confirm:true.",
@@ -96,7 +105,81 @@ fn build_tools() -> Vec<Value> {
                 "caption": { "type": "string", "description": "Pie de mensaje opcional" },
                 "dryRun": extra["dryRun"].clone(), "confirm": extra["confirm"].clone(), "idempotencyKey": extra["idempotencyKey"].clone()
             }, "required": ["to", "path"], "additionalProperties": false }), false, true),
+        tool("wa_reply", "Responder citando", "Responde citando el último mensaje del chat en la app de WhatsApp. Acción real e irreversible: dryRun:true primero; confirm:true para enviar.",
+            json!({ "type": "object", "properties": {
+                "to": to_param(), "text": { "type": "string", "description": "Texto de la respuesta" },
+                "dryRun": extra["dryRun"].clone(), "confirm": extra["confirm"].clone(), "idempotencyKey": extra["idempotencyKey"].clone()
+            }, "required": ["to", "text"], "additionalProperties": false }), false, true),
+        tool("wa_forward", "Reenviar último mensaje", "Reenvía el último mensaje del chat \"to\" al chat \"target\". Acción real e irreversible (no se puede deshacer).",
+            json!({ "type": "object", "properties": { "to": to_param(), "target": target_param() }, "required": ["to", "target"], "additionalProperties": false }), false, true),
+        tool("wa_delete_message", "Borrar último mensaje", "Borra el último mensaje del chat (para todos si WhatsApp lo permite). Irreversible: exige confirmDelete:true.",
+            json!({ "type": "object", "properties": {
+                "to": to_param(),
+                "confirmDelete": { "type": "boolean", "description": "Debe ser true: confirma que quieres borrar el mensaje" }
+            }, "required": ["to", "confirmDelete"], "additionalProperties": false }), false, true),
+        tool("wa_search_in_chat", "Buscar dentro del chat", "Busca un texto dentro de un chat de la app y devuelve las coincidencias visibles. Solo lectura.",
+            json!({ "type": "object", "properties": {
+                "to": to_param(),
+                "query": { "type": "string", "description": "Texto a buscar dentro del chat" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 40, "description": "Máximo de coincidencias (default 20)" }
+            }, "required": ["to", "query"], "additionalProperties": false }), true, false),
+        tool("wa_download_media", "Descargar media", "Descarga el adjunto del último mensaje con media del chat. No envía nada.",
+            json!({ "type": "object", "properties": { "to": to_param() }, "required": ["to"], "additionalProperties": false }), false, false),
+        tool("wa_mark_read", "Marcar chat como leído", "Abre el chat y lo marca como leído en la app.",
+            json!({ "type": "object", "properties": { "to": to_param() }, "required": ["to"], "additionalProperties": false }), false, false),
+        tool("wa_group_info", "Info del grupo", "Abre la información del grupo y lista sus participantes (los admin van marcados). Solo lectura.",
+            json!({ "type": "object", "properties": { "to": to_param() }, "required": ["to"], "additionalProperties": false }), true, false),
+        tool("wa_copy_generate", "Generar copy humano", "Genera variantes de copy de WhatsApp con tono humano y las revisa contra muletillas de IA y palabras de spam. Solo texto: no envía nada.",
+            json!({ "type": "object", "properties": {
+                "objetivo": { "type": "string", "enum": ["reactivar", "cobrar", "avisar", "agradecer", "general"], "description": "Intención del mensaje (default general)" },
+                "nombre": { "type": "string", "description": "Nombre del destinatario (opcional)" },
+                "tema": { "type": "string", "description": "De qué se habla, p.ej. \"el pedido de gorras\" (opcional)" },
+                "tono": { "type": "string", "enum": ["cercano", "formal", "directo"], "description": "Tono del copy (default cercano)" },
+                "idioma": { "type": "string", "enum": ["es", "en"], "description": "Idioma del copy (default es)" },
+                "n": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Cuántas variantes generar (default 3)" },
+                "maxChars": { "type": "integer", "minimum": 60, "maximum": 1000, "description": "Largo máximo por variante (default 320)" }
+            }, "additionalProperties": false }), true, false),
+        tool("wa_export_chat", "Exportar chat", "Lee los últimos mensajes de un chat y los guarda en audit/exports/ como txt, md o json; devuelve la ruta del archivo.",
+            json!({ "type": "object", "properties": {
+                "to": to_param(),
+                "last": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Cuántos mensajes exportar (default 12)" },
+                "format": { "type": "string", "enum": ["txt", "md", "json"], "description": "Formato del archivo (default md)" },
+                "scroll": scroll_param()
+            }, "required": ["to"], "additionalProperties": false }), false, false),
+        tool("wa_contact_lookup", "Buscar contacto", "Busca un contacto o número en los chats (wa.ps1 search) y avisa si está en la lista de opt-out. Solo lectura.",
+            json!({ "type": "object", "properties": {
+                "query": { "type": "string", "description": "Nombre, número o texto a buscar" }
+            }, "required": ["query"], "additionalProperties": false }), true, false),
+        tool("wa_optout_add", "Añadir opt-out", "Marca un contacto como opt-out: no se le enviarán mensajes (se respeta en envíos y campañas).",
+            json!({ "type": "object", "properties": {
+                "contact": { "type": "string", "description": "Contacto o número que pidió no recibir mensajes" }
+            }, "required": ["contact"], "additionalProperties": false }), false, false),
+        tool("wa_optout_list", "Listar opt-out", "Lista los contactos que pidieron no recibir mensajes.", no_params.clone(), true, false),
+        tool("wa_templates_save", "Guardar plantilla", "Guarda o actualiza una plantilla de mensaje con nombre en audit/wa-templates.json.",
+            json!({ "type": "object", "properties": {
+                "name": { "type": "string", "maxLength": 64, "description": "Nombre corto (letras, números, punto, guion o guion bajo)" },
+                "text": { "type": "string", "maxLength": 10000, "description": "Texto de la plantilla (admite {nombre}, {tema}, {dias})" }
+            }, "required": ["name", "text"], "additionalProperties": false }), false, false),
+        tool("wa_templates_list", "Listar plantillas", "Lista las plantillas guardadas (nombre, texto y fecha de guardado).", no_params.clone(), true, false),
+        tool("wa_config_get", "Leer configuración", "Devuelve wa-config.json (o los valores por defecto si no existe). Solo lectura.", no_params.clone(), true, false),
+        tool("wa_config_set", "Cambiar configuración", "Escribe una clave de wa-config.json (admite puntos: quietHours.start) con backup .bak. Los cambios aplican al reiniciar el servidor MCP.",
+            json!({ "type": "object", "properties": {
+                "key": { "type": "string", "description": "Clave a escribir, p.ej. \"quietHours.start\" o \"allowlist\"" },
+                "value": { "description": "Valor JSON nuevo (número, texto, booleano, lista u objeto)" }
+            }, "required": ["key", "value"], "additionalProperties": false }), false, false),
+        tool("wa_audit_tail", "Últimas líneas de auditoría", "Muestra las últimas entradas de audit/whatsapp-mcp-audit.jsonl (envíos y acciones registradas). Solo lectura.",
+            json!({ "type": "object", "properties": {
+                "lines": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Cuántas líneas finales devolver (default 20)" }
+            }, "additionalProperties": false }), true, false),
+        tool("wa_idem_clear", "Limpiar idempotencia", "Borra las claves de idempotencia guardadas para permitir reenvíos con la misma idempotencyKey.", no_params.clone(), false, false),
+        tool("wa_health", "Salud del asistente", "Comprueba app, navegador, configuración, auditoría y versión del servidor; devuelve un informe JSON con el estado de cada parte.", no_params.clone(), true, false),
+        tool("wa_unread_summary", "Resumen de no leídos", "Lista los chats con mensajes sin leer y su último mensaje. Solo lectura.", no_params.clone(), true, false),
+        tool("wa_campaign_apply", "Aplicar plan de campaña", "Marca en campaign-state.json los envíos de un plan (JSON de wa_campaign_plan) guardado en un archivo: actualiza cooldowns y lastCampaignAt. NO envía nada.",
+            json!({ "type": "object", "properties": {
+                "planFile": { "type": "string", "description": "Ruta absoluta del archivo JSON con el plan ({queue:[...]} o lista de mensajes)" }
+            }, "required": ["planFile"], "additionalProperties": false }), false, false),
         tool("waweb_open", "Abrir pestaña de WhatsApp Web", "Asegura una pestaña propia de WhatsApp Web en Edge (misma sesión, sin QR) y la deja abierta. Úsala antes de las demás waweb_*.", no_params.clone(), false, false),
+        tool("waweb_status", "Estado del navegador y la pestaña", "Reporta el estado del navegador conectado (browse status) y si existe la pestaña de WhatsApp Web, con su id, URL y si está ocupada. Solo lectura.", no_params.clone(), true, false),
         tool("waweb_list_chats", "Listar chats (navegador)", "Lista chats recientes leyendo la base local de WhatsApp Web en la pestaña (funciona en segundo plano). Solo lectura.", no_params.clone(), true, false),
         tool("waweb_read_chat", "Leer chat (navegador)", "Abre un chat en la pestaña de WhatsApp Web y devuelve sus últimos mensajes renderizados. Funciona en segundo plano. Solo lectura. response_format: detailed (JSON con remitente/hora, default) o concise (solo texto).",
             json!({ "type": "object", "properties": {
@@ -104,11 +187,43 @@ fn build_tools() -> Vec<Value> {
                 "last": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Cuántos mensajes devolver (default 12, máximo 50)" },
                 "response_format": response_format_param()
             }, "required": ["to"], "additionalProperties": false }), true, false),
+        tool("waweb_search_messages", "Buscar mensajes (navegador)", "Abre el buscador interno del chat en WhatsApp Web, busca un texto y devuelve las coincidencias con el contexto de los mensajes vecinos. Solo lectura.",
+            json!({ "type": "object", "properties": {
+                "to": to_param(),
+                "query": { "type": "string", "description": "Texto a buscar dentro del chat" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Máximo de coincidencias (default 20)" },
+                "response_format": response_format_param()
+            }, "required": ["to", "query"], "additionalProperties": false }), true, false),
         tool("waweb_send_text", "Enviar mensaje (navegador)", "Envía un mensaje desde la pestaña de WhatsApp Web en segundo plano (no roba el foco). dryRun primero; confirm:true para enviar.",
             json!({ "type": "object", "properties": {
                 "to": to_param(), "text": { "type": "string", "description": "Texto a enviar" },
                 "dryRun": extra["dryRun"].clone(), "confirm": extra["confirm"].clone(), "idempotencyKey": extra["idempotencyKey"].clone()
             }, "required": ["to", "text"], "additionalProperties": false }), false, true),
+        tool("waweb_send_file", "Enviar archivo (navegador)", "Adjunta un archivo (documento) en WhatsApp Web y lo envía con pie de mensaje opcional, en segundo plano. dryRun primero; confirm:true para enviar. Límite: wawebMaxFileBytes (wa-config.json).",
+            json!({ "type": "object", "properties": {
+                "to": to_param(), "path": { "type": "string", "description": "Ruta absoluta del archivo en este PC" },
+                "caption": { "type": "string", "description": "Pie de mensaje opcional" },
+                "dryRun": extra["dryRun"].clone(), "confirm": extra["confirm"].clone(), "idempotencyKey": extra["idempotencyKey"].clone()
+            }, "required": ["to", "path"], "additionalProperties": false }), false, true),
+        tool("waweb_reply", "Responder citando (navegador)", "Responde citando un mensaje del chat en WhatsApp Web: abre el menú del mensaje → Responder, escribe la respuesta y la envía. dryRun primero; confirm:true para enviar.",
+            json!({ "type": "object", "properties": {
+                "to": to_param(), "text": { "type": "string", "description": "Texto de la respuesta" },
+                "quote": { "type": "string", "description": "Fragmento del mensaje a citar (default: el último mensaje entrante)" },
+                "dryRun": extra["dryRun"].clone(), "confirm": extra["confirm"].clone(), "idempotencyKey": extra["idempotencyKey"].clone()
+            }, "required": ["to", "text"], "additionalProperties": false }), false, true),
+        tool("waweb_mark_read", "Marcar chat como leído (navegador)", "Abre el chat y pulsa menú → \"Marcar como leído\" si existe. En WhatsApp Web abrir el chat ya lo marca leído, así que esto es un refuerzo.",
+            json!({ "type": "object", "properties": { "to": to_param() }, "required": ["to"], "additionalProperties": false }), false, false),
+        tool("waweb_download_media", "Descargar media (navegador)", "En el chat abierto, pulsa el botón de descarga del último mensaje con media (o del que coincida con match) y reporta qué se descargó. No envía nada.",
+            json!({ "type": "object", "properties": {
+                "to": to_param(),
+                "match": { "type": "string", "description": "Texto que debe contener el mensaje con media (opcional)" },
+                "last": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Cuántos mensajes mirar hacia atrás (default 20)" }
+            }, "required": ["to"], "additionalProperties": false }), false, false),
+        tool("waweb_export_contacts", "Exportar contactos a CSV (navegador)", "Lee los contactos de WhatsApp Web y escribe un CSV (id,name,phone) en audit/ o media/. Solo lectura de WhatsApp; el CSV queda en este PC.",
+            json!({ "type": "object", "properties": {
+                "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Máximo de contactos (default 500)" },
+                "outputDir": { "type": "string", "enum": ["audit", "media"], "description": "Carpeta de destino (default audit)" }
+            }, "additionalProperties": false }), false, false),
         tool("wa_campaign_plan", "Planificar campaña de reactivación", "Planifica una campaña SOLO para clientes que ya escribieron antes (los números sin historial entrante se rechazan: sería spam). Aplica opt-out, cooldown, límite diario y horario; personaliza el copy ({nombre}, {tema}, {dias}) y devuelve la cola con horarios y pausas humanas. NO envía nada.",
             json!({ "type": "object", "properties": {
                 "clients": { "type": "array", "description": "Clientes a reactivar (solo los que ya escribieron)", "items": { "type": "object" } },
@@ -152,4 +267,121 @@ pub fn prompt_defs() -> Vec<Value> {
             ]
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalogo_completo_coherente_y_unico() {
+        let tools = tools();
+        assert_eq!(tools.len(), 43, "el catálogo debe tener 43 herramientas");
+        let mut names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        let total = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), total, "no puede haber nombres repetidos");
+
+        for expected in [
+            "wa_reply",
+            "wa_forward",
+            "wa_delete_message",
+            "wa_search_in_chat",
+            "wa_download_media",
+            "wa_mark_read",
+            "wa_group_info",
+            "wa_copy_generate",
+            "wa_export_chat",
+            "wa_contact_lookup",
+            "wa_optout_add",
+            "wa_optout_list",
+            "wa_templates_save",
+            "wa_templates_list",
+            "wa_config_get",
+            "wa_config_set",
+            "wa_audit_tail",
+            "wa_idem_clear",
+            "wa_health",
+            "wa_unread_summary",
+            "wa_campaign_apply",
+            "waweb_send_file",
+            "waweb_search_messages",
+            "waweb_reply",
+            "waweb_mark_read",
+            "waweb_download_media",
+            "waweb_export_contacts",
+            "waweb_status",
+        ] {
+            assert!(names.contains(&expected), "falta {expected}");
+        }
+
+        for t in tools {
+            let name = t["name"].as_str().unwrap();
+            assert!(!t["title"].as_str().unwrap().is_empty(), "{name}: title");
+            assert!(
+                !t["description"].as_str().unwrap().is_empty(),
+                "{name}: description"
+            );
+            let schema = &t["inputSchema"];
+            assert_eq!(schema["type"], "object", "{name}: inputSchema");
+            assert_eq!(
+                schema["additionalProperties"], false,
+                "{name}: additionalProperties"
+            );
+            assert_eq!(t["outputSchema"]["type"], "object", "{name}: outputSchema");
+            let ann = &t["annotations"];
+            assert!(ann["readOnlyHint"].is_boolean(), "{name}: readOnlyHint");
+            assert!(
+                ann["destructiveHint"].is_boolean(),
+                "{name}: destructiveHint"
+            );
+            // Envíos nunca se anuncian como solo lectura.
+            if name == "wa_send_text"
+                || name.starts_with("waweb_send")
+                || name == "wa_reply"
+                || name == "waweb_reply"
+            {
+                assert_eq!(
+                    ann["readOnlyHint"], false,
+                    "{name}: un envío no es readOnly"
+                );
+                assert_eq!(
+                    ann["destructiveHint"], true,
+                    "{name}: un envío es destructivo"
+                );
+            }
+            if ann["readOnlyHint"] == true {
+                assert_eq!(
+                    ann["destructiveHint"], false,
+                    "{name}: una lectura no es destructiva"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn esquemas_niegan_propiedades_extra_y_exigen_lo_necesario() {
+        let by_name = |n: &str| tools().iter().find(|t| t["name"] == n).cloned().unwrap();
+        let reply = by_name("wa_reply");
+        let required: Vec<&str> = reply["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required, vec!["to", "text"]);
+        let del = by_name("wa_delete_message");
+        assert!(del["inputSchema"]["properties"]["confirmDelete"].is_object());
+        let cfg = by_name("wa_config_set");
+        assert!(cfg["inputSchema"]["properties"]["value"].is_object());
+        let fmt = by_name("wa_export_chat");
+        let enum_vals: Vec<&str> = fmt["inputSchema"]["properties"]["format"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(enum_vals, vec!["txt", "md", "json"]);
+    }
 }

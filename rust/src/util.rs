@@ -48,6 +48,14 @@ pub fn error_code_for(text: &str) -> &'static str {
         "WA_BROWSER_NOT_CONNECTED"
     } else if t.contains("falta el parámetro") {
         "WA_PARAM_MISSING"
+    } else if t.contains("wa-config") && (t.contains("ilegible") || t.contains("no es un objeto")) {
+        "WA_CONFIG_INVALID"
+    } else if t.contains("wa-state.json ilegible") {
+        "WA_STATE_INVALID"
+    } else if t.contains("plan de campaña inválido") {
+        "WA_PLAN_INVALID"
+    } else if t.contains("no se pudo escribir") || t.contains("no se pudo leer") {
+        "WA_IO_ERROR"
     } else if t.contains("espera") || t.contains("rate") || t.contains("demasiados") {
         "WA_RATE_LIMITED"
     } else {
@@ -201,7 +209,8 @@ pub fn mask_contact(s: &str) -> String {
     }
 }
 
-fn fold(s: &str) -> String {
+/// Normaliza un texto a minúsculas ASCII sin acentos (solo letras y dígitos).
+pub fn fold(s: &str) -> String {
     s.to_lowercase()
         .chars()
         .map(|c| match c {

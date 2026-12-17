@@ -6,6 +6,7 @@
 //! Contrato: el binario se ejecuta con cwd = raíz del repo (donde viven `wa.ps1`,
 //! `wa-config.json` y `audit/`).
 
+pub mod assistant;
 pub mod campaign;
 pub mod config;
 pub mod dispatch;
@@ -17,3 +18,4 @@ pub mod runners;
 pub mod state;
 pub mod tools;
 pub mod util;
+pub mod web;
