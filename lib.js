@@ -68,12 +68,6 @@ function truncate(text, max = 500) {
   return s.length > max ? s.slice(0, max) + '…' : s;
 }
 
-// Fecha local YYYY-MM-DD para nombres de archivo.
-function todayStamp(now = new Date()) {
-  const p = (n) => String(n).padStart(2, '0');
-  return `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}`;
-}
-
 // Busca la foto de un cliente dentro de la carpeta de medios (jpg/png/webp),
 // por número de contacto (solo dígitos) o por nombre normalizado.
 function resolveMedia(mediaDir, { contact = '', name = '' } = {}) {
@@ -297,7 +291,7 @@ function safeJson(text, fallback = null) {
 }
 
 module.exports = {
-  normalizeTo, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate, todayStamp,
+  normalizeTo, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate,
   resolveMedia, allowlistMatch,
   escapeRegExp, labelPattern, mimeTypeFor, parseBrowseTabs, pickWaTab, parseMessageMeta,
   messageDirection, formatMessagesText, formatChatsText, formatSearchText, maskDigits,

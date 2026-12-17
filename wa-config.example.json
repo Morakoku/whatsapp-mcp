@@ -6,5 +6,6 @@
   "minSendIntervalMs": 2000,
   "quietHours": { "enabled": false, "start": 20, "end": 7 },
   "timeouts": { "appMs": 180000, "browseMs": 180000 },
-  "audit": { "maxBytes": 5242880, "keepFiles": 3 }
+  "audit": { "maxBytes": 5242880, "keepFiles": 3 },
+  "privacyMode": false
 }

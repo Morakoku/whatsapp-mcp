@@ -122,34 +122,27 @@ wa_campaign_plan {
 3. FPS: **10–15** basta para UI. Captura el cursor solo si ayuda.
 4. Graba una escena por archivo (más fácil de recortar).
 5. En el editor: borra frames de espera, recorta sobrante, acelera tramos muertos y difumina cualquier dato real con la herramienta de desenfoque.
-6. Exporta a GIF con **15 fps** y ancho **900–1200 px**.
+6. Exporta el video en MP4 (H.264, 1080p).
 
 ### Alternativas
 
-- **LICEcap**: grabación directa a GIF (menos edición).
-- **OBS Studio**: graba MP4 y convierte a GIF (mejor control).
+- **OBS Studio**: grabación MP4 de alta calidad (recomendada para el video final).
+- **LICEcap / ScreenToGif**: GIF rápido para una vista previa ligera.
 
-### Optimizar el GIF (objetivo: < 5 MB)
+### Video vs GIF
 
-- `gifski --fps 15 --width 1000 -o demo.gif video.mp4` (o ezgif.com).
-- Elimina frames repetidos y recorta silencios del agente.
-- Si pesa demasiado: reduce ancho, baja a 10 fps o acorta la escena 3.
+El README usa un **video MP4** (`assets/demo.mp4`). La demo actual además se genera por código con HyperFrames desde `demo/index.html` (`npx hyperframes render`), así que se puede re-renderizar sin grabar pantalla. Si quieres un GIF ligero para chats o previews: `gifski --fps 15 --width 1000 -o demo.gif demo.mp4` (o ezgif.com), recortado a < 5 MB.
 
 ### Publicarlo
 
-1. Guarda el archivo como `assets/demo.gif`.
-2. En `README.md` (y `README.en.md`), sustituye el marcador:
+1. Guarda el video como `assets/demo.mp4` (o el GIF como `assets/demo.gif`).
+2. En `README.md` (y `README.en.md`) enlázalo:
 
    ```markdown
-   > 🎬 **GIF demostrativo: próximamente.** ...
+   > 🎬 **Video demostrativo:** [▶ ver demo.mp4](assets/demo.mp4)
    ```
 
-   por:
-
-   ```markdown
-   ![Demo: leer, enviar con dryRun y planificar una campaña](assets/demo.gif)
-   ```
-
+   Si además tienes GIF, puedes incrustarlo con `![Demo](assets/demo.gif)`.
 3. Revisa que se vea bien en tema claro y oscuro.
 
 ---

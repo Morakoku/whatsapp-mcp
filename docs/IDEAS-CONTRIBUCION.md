@@ -1,4 +1,4 @@
-# Ideas de contribución («good first issue»)
+﻿# Ideas de contribución («good first issue»)
 
 Propuestas listas para crear como issues en https://github.com/Morakoku/whatsapp-mcp/issues. Copia el título y el cuerpo tal cual (o adáptalos), añade la etiqueta sugerida y siéntete libre de abrir un issue por cada una.
 
@@ -155,7 +155,7 @@ El README tiene un marcador «GIF próximamente». El guion exacto y las herrami
 Propuesta:
 - Grabar las 3 escenas con un contacto de prueba, arrancando con la instalación vía `npx -y @morakoku/whatsapp-mcp` en cualquier cliente (OpenCode, Claude, Codex, Cursor…).
 - Difuminar datos y optimizar a < 5 MB.
-- Guardar `assets/demo.gif` y actualizar el README.
+- Guardar `assets/demo.mp4` y actualizar el README.
 - Añadir al PR el peso final y el ancho del GIF.
 
 Aceptación: el GIF se ve bien en el README, muestra `npx` como instalación, no muestra datos reales y pesa menos de 5 MB.
