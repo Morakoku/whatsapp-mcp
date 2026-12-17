@@ -1,8 +1,8 @@
-# whatsapp-mcp · Beta 0.01
+# whatsapp-mcp · Beta 0.1.1
 
 [![CI](https://github.com/Morakoku/whatsapp-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Morakoku/whatsapp-mcp/actions/workflows/ci.yml)
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
-[![Beta 0.01](https://img.shields.io/badge/versi%C3%B3n-0.1.0--beta-orange.svg)](CHANGELOG.md)
+[![Beta 0.1.1](https://img.shields.io/badge/versi%C3%B3n-0.1.0--beta-orange.svg)](CHANGELOG.md)
 [![Transporte: stdio](https://img.shields.io/badge/transporte-stdio-blue.svg)](#clientes)
 [![Windows: modo app](https://img.shields.io/badge/Windows-modo%20app-0078D6.svg)](#requisitos)
 [![Rust: motor opcional](https://img.shields.io/badge/Rust-motor%20opcional-CE422B.svg)](rust/README.md)
@@ -11,7 +11,7 @@
 
 **Servidor MCP estándar (stdio) para WhatsApp: lee chats y envía mensajes desde cualquier agente (OpenCode, Claude Code/Desktop, Codex, Cursor…) usando la cuenta ya vinculada en tu PC - sin QR, sin sesiones nuevas.**
 
-> 🧪 **Beta 0.01** (`0.1.0-beta`): es una versión temprana. Se aceptan comentarios, reportes y personas que quieran ayudar a mejorarla. Ver [Contribuir](#contribuir).
+> 🧪 **Beta 0.1.1** (`0.1.1`): es una versión temprana. Se aceptan comentarios, reportes y personas que quieran ayudar a mejorarla. Ver [Contribuir](#contribuir).
 
 ![Demo: leer, enviar con dryRun y planificar una campaña](assets/demo.gif)
 
@@ -169,6 +169,8 @@ Notas:
 - `wa-config.json` se lee del directorio de trabajo del servidor; si tu cliente permite `cwd`, apunta a la carpeta donde tengas tu configuración (y `audit/`).
 - Para usar el motor Rust opcional en desarrollo, registra el `.exe` con `cwd` = raíz del repo (ver [Instalación rápida](#instalación-rápida)).
 
+**Catálogo completo (motor Rust, 43 herramientas):** además de las de arriba incluye `wa_metrics`, `wa_reply`, `wa_forward`, `wa_delete_message`, `wa_search_in_chat`, `wa_download_media`, `wa_mark_read`, `wa_group_info`, `wa_copy_generate`, `wa_export_chat`, `wa_contact_lookup`, `wa_optout_add/list`, `wa_templates_save/list`, `wa_config_get/set`, `wa_audit_tail`, `wa_idem_clear`, `wa_health`, `wa_unread_summary`, `wa_campaign_apply` y las `waweb_*` (`status`, `search_messages`, `send_file`, `reply`, `mark_read`, `download_media`, `export_contacts`). Lista viva disponible con `wa_help`.
+
 ## Configuración
 
 Copia `wa-config.example.json` como `wa-config.json` (queda ignorado por git) para ajustar:
@@ -301,4 +303,4 @@ Ver [CONTRIBUTING.md](CONTRIBUTING.md) para el detalle y [CONTRIBUTORS.md](CONTR
 
 ---
 
-*Hecho con cariño para automatizar cosas pequeñas y útiles. Beta 0.01 - esperamos tu feedback.*
+*Hecho con cariño para automatizar cosas pequeñas y útiles. Beta 0.1.1 - esperamos tu feedback.*

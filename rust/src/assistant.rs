@@ -908,14 +908,14 @@ mod tests {
 
         // Sin config (defaults) la salud general sigue ok.
         let (ok, report) = health_report(HealthChecks {
-            version: "0.1.0-beta",
+            version: "0.1.1",
             app: Ok("ventana ok".into()),
             browse: Err("sin navegador".into()),
             config_path: &cfg_path,
             data_dir: &audit_dir,
         });
         assert!(ok, "{report}");
-        assert_eq!(report["version"], "0.1.0-beta");
+        assert_eq!(report["version"], "0.1.1");
         assert_eq!(report["app"]["ok"], true);
         assert_eq!(report["browse"]["ok"], false);
         assert_eq!(report["config"]["ok"], false);
@@ -928,7 +928,7 @@ mod tests {
         // Config corrupta: salud degradada.
         std::fs::write(&cfg_path, "{roto").unwrap();
         let (ok, report) = health_report(HealthChecks {
-            version: "0.1.0-beta",
+            version: "0.1.1",
             app: Err("app cerrada".into()),
             browse: Ok("tabs ok".into()),
             config_path: &cfg_path,

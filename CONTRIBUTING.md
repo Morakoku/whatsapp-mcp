@@ -1,6 +1,6 @@
 # Contribuir a whatsapp-mcp
 
-¡Gracias por querer ayudar! Este proyecto está en **Beta 0.01** y todo comentario suma.
+¡Gracias por querer ayudar! Este proyecto está en **Beta 0.1.1** y todo comentario suma.
 
 ## Formas de contribuir
 

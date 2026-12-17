@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.1] - 2026-12-17
+
+### Añadido
+- Catálogo MCP ampliado a **43 herramientas** en el motor Rust: 7 de app (`wa_reply`, `wa_forward`, `wa_delete_message`, `wa_search_in_chat`, `wa_download_media`, `wa_mark_read`, `wa_group_info`), 14 del asistente (`wa_copy_generate`, `wa_export_chat`, `wa_contact_lookup`, `wa_optout_add/list`, `wa_templates_save/list`, `wa_config_get/set`, `wa_audit_tail`, `wa_idem_clear`, `wa_health`, `wa_unread_summary`, `wa_campaign_apply`) y 7 de navegador (`waweb_status`, `waweb_search_messages`, `waweb_send_file`, `waweb_reply`, `waweb_mark_read`, `waweb_download_media`, `waweb_export_contacts`), más `wa_metrics`.
+- `wa.ps1`: `contactinfo`, `archive`, `pin`/`unpin`, `mute`, `labels`, `readreceipts`, `blockcontact`, `history`, `selectchat`, `typing` y `-Slow` en `send`/`reply`.
+- GIF demo v3 en el README (guion TÚ → AGENTE → WHATSAPP).
+- Métricas de uso (`wa_metrics`), lotes JSON-RPC, property tests y pruebas de concurrencia, cancelación y rotación de auditoría.
+
+### Cambiado
+- El motor Rust es la implementación vigente (OpenCode ya ejecuta su binario); el servidor JS queda como referencia.
+- Versión unificada a `0.1.1` en todos los manifiestos y documentos.
+
 ## [0.1.0-beta] - 2026-12-16
 
 Primera versión pública (Beta 0.01).
