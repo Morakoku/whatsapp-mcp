@@ -13,7 +13,7 @@
 
 > 🧪 **Beta 0.01** (`0.1.0-beta`): es una versión temprana. Se aceptan comentarios, reportes y personas que quieran ayudar a mejorarla. Ver [Contribuir](#contribuir).
 
-> 🎬 **GIF demostrativo: próximamente.** Mientras tanto, el guion de las escenas y cómo grabarlo están en [docs/DEMO.md](docs/DEMO.md).
+> 🎬 **GIF demostrativo: próximamente.** Se grabará solo la ventana del agente (WhatsApp queda fuera de cámara). Guion y cómo grabarlo en [docs/DEMO.md](docs/DEMO.md).
 
 ## Motores y canales
 
