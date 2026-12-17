@@ -29,7 +29,14 @@ fn send_extra() -> Value {
     })
 }
 
-fn tool(name: &str, title: &str, description: &str, schema: Value, read_only: bool, destructive: bool) -> Value {
+fn tool(
+    name: &str,
+    title: &str,
+    description: &str,
+    schema: Value,
+    read_only: bool,
+    destructive: bool,
+) -> Value {
     json!({
         "name": name,
         "title": title,
@@ -135,6 +142,6 @@ pub fn prompt_defs() -> Vec<Value> {
             "arguments": [
                 { "name": "clientes", "description": "Lista de clientes (nombre y último tema) en texto o CSV", "required": false }
             ]
-        })
+        }),
     ]
 }

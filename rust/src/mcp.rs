@@ -38,7 +38,9 @@ fn respond(id: Option<Value>, result: Value) {
 }
 
 fn fail(id: Option<Value>, code: i64, message: &str) {
-    emit(json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "error": { "code": code, "message": message } }));
+    emit(
+        json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "error": { "code": code, "message": message } }),
+    );
 }
 
 fn doc_base() -> PathBuf {
@@ -63,10 +65,20 @@ fn file_uri(p: &std::path::Path) -> String {
 pub fn doc_pairs() -> Vec<(String, String, PathBuf, String)> {
     let root = doc_base();
     let mut out = Vec::new();
-    for f in ["README.md", "CONTRIBUTING.md", "RESEARCH-WHATSAPP-WEB.md", "AUDIT-MCP-BEST-PRACTICES.md", "LICENSE"] {
+    for f in [
+        "README.md",
+        "CONTRIBUTING.md",
+        "RESEARCH-WHATSAPP-WEB.md",
+        "AUDIT-MCP-BEST-PRACTICES.md",
+        "LICENSE",
+    ] {
         let p = root.join(f);
         if p.exists() {
-            let mime = if f == "LICENSE" { "text/plain" } else { "text/markdown" };
+            let mime = if f == "LICENSE" {
+                "text/plain"
+            } else {
+                "text/markdown"
+            };
             out.push((file_uri(&p), f.to_string(), p, mime.to_string()));
         }
     }
@@ -94,24 +106,37 @@ pub fn resources_list() -> Vec<Value> {
 }
 
 fn prompt_messages(name: &str, args: &Value) -> Option<Vec<Value>> {
-    let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("<contacto>");
+    let to = args
+        .get("to")
+        .and_then(|v| v.as_str())
+        .unwrap_or("<contacto>");
     let text = match name {
         "resumir_chat" => {
-            let last = args.get("last").and_then(|v| v.as_i64()).unwrap_or(20).clamp(1, 50);
+            let last = args
+                .get("last")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(20)
+                .clamp(1, 50);
             format!(
                 "Lee el chat de {} con wa_read_chat (to: {:?}, last: {}) y hazme un resumen: quién escribió, qué piden, pendientes y fecha de lo último. No envíes nada.",
                 to, to, last
             )
         }
         "borrador_respuesta" => {
-            let tono = args.get("tono").and_then(|v| v.as_str()).unwrap_or("cercano y profesional");
+            let tono = args
+                .get("tono")
+                .and_then(|v| v.as_str())
+                .unwrap_or("cercano y profesional");
             format!(
                 "Lee el chat de {} con wa_read_chat, redacta un borrador de respuesta en tono {} y muéstramelo. NO lo envíes; si quiero enviarlo te lo pediré después con wa_send_text (dryRun primero).",
                 to, tono
             )
         }
         "reactivar_clientes" => {
-            let clientes = args.get("clientes").and_then(|v| v.as_str()).unwrap_or("<pega aquí tu lista de clientes con nombre y último tema>");
+            let clientes = args
+                .get("clientes")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<pega aquí tu lista de clientes con nombre y último tema>");
             format!(
                 "Diseña un mensaje de reactivación personalizado por cliente SOLO para clientes que ya han escrito antes (nada de números nuevos: sería spam). Reglas: copy personalizado con nombre y último tema, tono humano, un solo mensaje corto, sin enlaces innecesarios, horario laboral, cooldown entre mensajes y máximo 1 por cliente. Clientes: {}. Entrégame: mensaje por cliente + orden de envío con esperas. NO envíes nada todavía.",
                 clientes
@@ -119,7 +144,9 @@ fn prompt_messages(name: &str, args: &Value) -> Option<Vec<Value>> {
         }
         _ => return None,
     };
-    Some(vec![json!({ "role": "user", "content": { "type": "text", "text": text } })])
+    Some(vec![
+        json!({ "role": "user", "content": { "type": "text", "text": text } }),
+    ])
 }
 
 fn _unused() {}
@@ -129,22 +156,35 @@ pub fn serve() {
     let pending = Arc::new(AtomicUsize::new(0));
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
-        let line = match line { Ok(l) => l, Err(_) => continue };
-        if line.trim().is_empty() { continue; }
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
         if line.len() > 8 * 1024 * 1024 {
             fail(None, -32600, "Petición demasiado grande");
             continue;
         }
         let msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
-            Err(_) => { fail(None, -32700, "JSON inválido"); continue; }
+            Err(_) => {
+                fail(None, -32700, "JSON inválido");
+                continue;
+            }
         };
-        if !msg.is_object() { fail(None, -32600, "Petición inválida"); continue; }
+        if !msg.is_object() {
+            fail(None, -32600, "Petición inválida");
+            continue;
+        }
         let id = msg.get("id").cloned();
         let method = match msg.get("method").and_then(|m| m.as_str()) {
             Some(m) => m.to_string(),
             None => {
-                if id.is_some() { fail(id, -32600, "Petición inválida: falta \"method\""); }
+                if id.is_some() {
+                    fail(id, -32600, "Petición inválida: falta \"method\"");
+                }
                 continue;
             }
         };
@@ -152,18 +192,28 @@ pub fn serve() {
 
         match method.as_str() {
             "initialize" => {
-                let requested = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("");
-                let version = if PROTOCOLS.contains(&requested) { requested } else { "2025-06-18" };
-                respond(id, json!({
-                    "protocolVersion": version,
-                    "capabilities": {
-                        "tools": { "listChanged": false },
-                        "resources": { "listChanged": false, "subscribe": false },
-                        "prompts": { "listChanged": false }
-                    },
-                    "serverInfo": { "name": SERVER_NAME, "version": VERSION },
-                    "instructions": instructions()
-                }));
+                let requested = params
+                    .get("protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let version = if PROTOCOLS.contains(&requested) {
+                    requested
+                } else {
+                    "2025-06-18"
+                };
+                respond(
+                    id,
+                    json!({
+                        "protocolVersion": version,
+                        "capabilities": {
+                            "tools": { "listChanged": false },
+                            "resources": { "listChanged": false, "subscribe": false },
+                            "prompts": { "listChanged": false }
+                        },
+                        "serverInfo": { "name": SERVER_NAME, "version": VERSION },
+                        "instructions": instructions()
+                    }),
+                );
             }
             "notifications/initialized" | "initialized" => {}
             "notifications/cancelled" => {
@@ -181,7 +231,10 @@ pub fn serve() {
                 match known {
                     None => fail(id, -32602, &format!("Recurso no disponible: {}", uri)),
                     Some((_, _, path, mime)) => match std::fs::read_to_string(&path) {
-                        Ok(text) => respond(id, json!({ "contents": [{ "uri": uri, "mimeType": mime, "text": text }] })),
+                        Ok(text) => respond(
+                            id,
+                            json!({ "contents": [{ "uri": uri, "mimeType": mime, "text": text }] }),
+                        ),
                         Err(_) => fail(id, -32603, &format!("No se pudo leer el recurso: {}", uri)),
                     },
                 }
@@ -203,9 +256,15 @@ pub fn serve() {
                 }
             }
             "tools/call" => {
-                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let known = tools::tools().iter().any(|t| t["name"].as_str() == Some(name.as_str()));
+                let known = tools::tools()
+                    .iter()
+                    .any(|t| t["name"].as_str() == Some(name.as_str()));
                 if !known {
                     fail(id, -32602, &format!("Herramienta desconocida: {}", name));
                 } else {
@@ -221,7 +280,9 @@ pub fn serve() {
                         // Guard RAII: el contador se decrementa aunque haya panic.
                         struct PendingGuard(Arc<AtomicUsize>);
                         impl Drop for PendingGuard {
-                            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::SeqCst);
+                            }
                         }
                         let _pg = PendingGuard(pending2);
 
@@ -233,7 +294,9 @@ pub fn serve() {
                         }
                         let res = match result {
                             Ok(r) => r,
-                            Err(_) => dispatch::ToolOut::err("Error interno: la herramienta falló inesperadamente (panic)."),
+                            Err(_) => dispatch::ToolOut::err(
+                                "Error interno: la herramienta falló inesperadamente (panic).",
+                            ),
                         };
                         let mut sc = json!({ "ok": !res.is_error, "output": res.text });
                         if let Some(c) = &res.code {
@@ -252,7 +315,9 @@ pub fn serve() {
                 }
             }
             other => {
-                if id.is_some() { fail(id, -32601, &format!("Método no soportado: {}", other)); }
+                if id.is_some() {
+                    fail(id, -32601, &format!("Método no soportado: {}", other));
+                }
             }
         }
     }

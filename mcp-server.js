@@ -8,7 +8,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const readline = require('node:readline');
-const { normalizeTo, clampInt, withCode, validFilePath, truncate } = require('./lib');
+const { normalizeTo, clampInt, withCode, validFilePath, truncate, allowlistMatch } = require('./lib');
 const { planCampaign, loadState: loadCampaignState } = require('./campaign');
 const { humanize, checkCopy } = require('./humanizer');
 
@@ -202,11 +202,9 @@ function checkContactPolicy(to) {
     return { ok: false, error: `Estado de límites ilegible (${STATE_ERROR}). Repara o borra audit/wa-state.json conscientemente antes de enviar.` };
   }
   if (CONFIG.allowlist.length) {
-    const allowed = CONFIG.allowlist.some(x => {
-      const kx = contactKey(x);
-      return kx === key || (kx.length >= 6 && key.includes(kx)) || (key.length >= 6 && kx.includes(key));
-    });
-    if (!allowed) return { ok: false, error: `El contacto ${contact} no está en la lista blanca (wa-config.json → allowlist).` };
+    if (!allowlistMatch(CONFIG.allowlist, key)) {
+      return { ok: false, error: `El contacto ${contact} no está en la lista blanca (wa-config.json → allowlist).` };
+    }
   }
   const rec = STATE.contacts[key];
   if (rec && rec.lastAt) {
@@ -615,9 +613,16 @@ const res = await page.evaluate(async () => {
   const req = (q) => new Promise((res, rej) => { q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
   const db = await open('model-storage');
   const all = await req(db.transaction('chat', 'readonly').objectStore('chat').getAll());
+  const contacts = await req(db.transaction('contact', 'readonly').objectStore('contact').getAll());
   db.close();
+  const byId = new Map();
+  for (const c of contacts) {
+    const nm = c.name || c.pushname || null;
+    if (!nm) continue;
+    for (const k of [c.id, c.accountLid, c.phoneNumber]) if (k) byId.set(String(k), nm);
+  }
   return all.filter(c => (c.t || 0) > 0).sort((a, b) => (b.t || 0) - (a.t || 0)).slice(0, 40)
-    .map(c => ({ id: c.id, name: c.name || null, fecha: new Date((c.t || 0) * 1000).toISOString(), noLeidos: c.unreadCount || 0 }));
+    .map(c => ({ id: c.id, name: c.name || byId.get(String(c.id)) || null, fecha: new Date((c.t || 0) * 1000).toISOString(), noLeidos: c.unreadCount || 0 }));
 });
 console.log(JSON.stringify(res, null, 1));
 `, reqId);

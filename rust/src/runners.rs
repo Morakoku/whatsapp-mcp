@@ -39,23 +39,45 @@ pub fn cancel(reg: &Registry, key: &str) {
 /// Raíz del repo: donde viven wa.ps1, wa-config.json y audit/ (ver config::root_dir).
 pub fn wa_ps1_path() -> Option<PathBuf> {
     let p = crate::config::root_dir().join("wa.ps1");
-    if p.exists() { Some(p) } else { None }
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
 }
 
 pub fn browse_bin() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("BROWSE_BIN") {
         let pb = PathBuf::from(p);
-        if pb.exists() { return Some(pb); }
+        if pb.exists() {
+            return Some(pb);
+        }
     }
     let home = std::env::var("USERPROFILE").ok()?;
-    let p = PathBuf::from(home).join(".local").join("bin").join("browse.exe");
-    if p.exists() { Some(p) } else { None }
+    let p = PathBuf::from(home)
+        .join(".local")
+        .join("bin")
+        .join("browse.exe");
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
 }
 
 /// Ejecuta un comando, registra su PID bajo `key` y aplica timeout.
-pub fn run(mut cmd: Command, timeout: Duration, key: &str, reg: &Registry) -> Result<String, String> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("No se pudo iniciar el proceso: {e}"))?;
+pub fn run(
+    mut cmd: Command,
+    timeout: Duration,
+    key: &str,
+    reg: &Registry,
+) -> Result<String, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("No se pudo iniciar el proceso: {e}"))?;
     let pid = child.id();
     if let Ok(mut m) = reg.lock() {
         m.insert(key.to_string(), pid);
@@ -90,13 +112,17 @@ pub fn run(mut cmd: Command, timeout: Duration, key: &str, reg: &Registry) -> Re
                     kill_tree(pid);
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Ok(mut m) = reg.lock() { m.remove(key); }
+                    if let Ok(mut m) = reg.lock() {
+                        m.remove(key);
+                    }
                     return Err("Timeout: el proceso tardó demasiado.".to_string());
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
-                if let Ok(mut m) = reg.lock() { m.remove(key); }
+                if let Ok(mut m) = reg.lock() {
+                    m.remove(key);
+                }
                 return Err(format!("Error esperando el proceso: {e}"));
             }
         }
@@ -111,7 +137,9 @@ pub fn run(mut cmd: Command, timeout: Duration, key: &str, reg: &Registry) -> Re
     let deadline = Instant::now() + DRAIN_TIMEOUT;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() { break; }
+        if left.is_zero() {
+            break;
+        }
         match rx.recv_timeout(left) {
             Ok(("out", s)) => out = s,
             Ok((_, s)) => err = s,

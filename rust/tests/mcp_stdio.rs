@@ -24,7 +24,8 @@ fn run(lines: &[&str]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#;
+const INIT: &str =
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#;
 
 #[test]
 fn initialize_responde_serverinfo_y_capacidades() {
@@ -39,7 +40,8 @@ fn initialize_responde_serverinfo_y_capacidades() {
 
 #[test]
 fn version_no_soportada_se_negocia() {
-    let line = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1.0.0"}}"#;
+    let line =
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1.0.0"}}"#;
     let out = run(&[line]);
     assert_eq!(out[0]["result"]["protocolVersion"], "2025-06-18");
 }
@@ -49,7 +51,14 @@ fn tools_list_tiene_las_principales() {
     let out = run(&[INIT, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#]);
     let tools = out[1]["result"]["tools"].as_array().expect("tools");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    for n in ["wa_help", "wa_status", "wa_list_chats", "wa_send_text", "waweb_send_text", "wa_campaign_plan"] {
+    for n in [
+        "wa_help",
+        "wa_status",
+        "wa_list_chats",
+        "wa_send_text",
+        "waweb_send_text",
+        "wa_campaign_plan",
+    ] {
         assert!(names.contains(&n), "falta {n}");
     }
     for t in tools {
@@ -78,15 +87,29 @@ fn json_invalido_da_parse_error() {
 
 #[test]
 fn resources_read_solo_sirve_documentos_publicados() {
-    let out = run(&[INIT, r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#]);
+    let out = run(&[
+        INIT,
+        r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
+    ]);
     let resources = out[1]["result"]["resources"].as_array().expect("resources");
-    let readme = resources.iter().find(|r| r["name"] == "README.md").expect("README.md en resources/list");
+    let readme = resources
+        .iter()
+        .find(|r| r["name"] == "README.md")
+        .expect("README.md en resources/list");
     let uri = readme["uri"].as_str().unwrap();
 
-    let read_line = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":uri}}).to_string();
+    let read_line =
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":uri}})
+            .to_string();
     let bad_line = r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"file:///C:/Windows/win.ini"}}"#;
     let out2 = run(&[INIT, &read_line, bad_line]);
-    assert!(out2[1]["result"]["contents"][0]["text"].as_str().unwrap().len() > 50);
+    assert!(
+        out2[1]["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .len()
+            > 50
+    );
     assert_eq!(out2[2]["error"]["code"], -32602);
 }
 
@@ -97,7 +120,12 @@ fn prompts_list_y_get() {
         r#"{"jsonrpc":"2.0","id":2,"method":"prompts/list"}"#,
         r#"{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"resumir_chat","arguments":{"to":"3000000000"}}}"#,
     ]);
-    let names: Vec<&str> = out[1]["result"]["prompts"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+    let names: Vec<&str> = out[1]["result"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
     assert!(names.contains(&"reactivar_clientes"));
     assert_eq!(out[2]["result"]["messages"].as_array().unwrap().len(), 1);
 }

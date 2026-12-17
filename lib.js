@@ -95,4 +95,17 @@ function resolveMedia(mediaDir, { contact = '', name = '' } = {}) {
   return { ok: false, error: `No se encontró foto para "${name || contact}" en ${mediaDir}` };
 }
 
-module.exports = { normalizeTo, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate, todayStamp, resolveMedia };
+// Lista blanca: coincidencia exacta sobre la clave normalizada. Permite "*" (todo)
+// y prefijos explícitos como "57300*". Vacía = sin restricción.
+function allowlistMatch(allowlist, key) {
+  if (!Array.isArray(allowlist) || allowlist.length === 0) return true;
+  const k = String(key || '').toLowerCase();
+  return allowlist.some(x => {
+    const nx = normalizeTo(String(x)).toLowerCase();
+    if (nx === '*') return true;
+    if (nx.endsWith('*')) return k.startsWith(nx.slice(0, -1));
+    return nx === k;
+  });
+}
+
+module.exports = { normalizeTo, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate, todayStamp, resolveMedia, allowlistMatch };

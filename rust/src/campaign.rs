@@ -201,7 +201,9 @@ impl DateTime {
         let days = days_from_civil(year, month, day);
         let wall_ms =
             days * DAY_MS + (hour as i64 * 3600 + minute as i64 * 60 + second as i64) * 1000;
-        DateTime { ms: wall_ms - local_offset_ms() }
+        DateTime {
+            ms: wall_ms - local_offset_ms(),
+        }
     }
 
     /// Partes en hora local.
@@ -256,7 +258,10 @@ impl DateTime {
         let year: i64 = dp.next()?.parse().ok()?;
         let month: u32 = dp.next()?.parse().ok()?;
         let day: u32 = dp.next()?.parse().ok()?;
-        if dp.next().is_some() || !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month)
+        if dp.next().is_some()
+            || !(1..=12).contains(&month)
+            || day == 0
+            || day > days_in_month(year, month)
         {
             return None;
         }
@@ -398,7 +403,8 @@ fn to_minutes(value: &HourValue, def: i32) -> i32 {
                 Some((h, m)) => (h, Some(m)),
                 None => (t, None),
             };
-            let h_ok = !h_str.is_empty() && h_str.len() <= 2 && h_str.chars().all(|c| c.is_ascii_digit());
+            let h_ok =
+                !h_str.is_empty() && h_str.len() <= 2 && h_str.chars().all(|c| c.is_ascii_digit());
             let m_ok = m_str
                 .map(|m| m.len() == 2 && m.chars().all(|c| c.is_ascii_digit()))
                 .unwrap_or(true);
@@ -497,7 +503,6 @@ pub struct PlanInput {
     /// RNG inyectable (default: LCG con semilla del reloj) para pruebas reproducibles.
     pub random: Option<Box<dyn Fn() -> f64>>,
 }
-
 
 // --- Salida ---
 
@@ -604,7 +609,11 @@ impl State {
             .and_then(|v| v.as_array())
             .map(|list| list.iter().filter_map(value_as_text).collect())
             .unwrap_or_default();
-        State { last_campaign_at, contacts, opt_out }
+        State {
+            last_campaign_at,
+            contacts,
+            opt_out,
+        }
     }
 }
 
@@ -683,8 +692,13 @@ pub fn save_state(file: &Path, state: &State) -> Result<PathBuf, String> {
     let mut json = serde_json::to_string_pretty(&normalized)
         .map_err(|e| format!("saveState: JSON inválido: {}", e))?;
     json.push('\n');
-    fs::write(&resolved, json)
-        .map_err(|e| format!("saveState: no se pudo escribir {}: {}", resolved.display(), e))?;
+    fs::write(&resolved, json).map_err(|e| {
+        format!(
+            "saveState: no se pudo escribir {}: {}",
+            resolved.display(),
+            e
+        )
+    })?;
     Ok(resolved)
 }
 
@@ -917,8 +931,7 @@ pub fn plan_campaign(input: &PlanInput) -> Plan {
             continue;
         };
 
-        let opted_out =
-            client.opted_out || state.opt_out.iter().any(|c| same_contact(c, &contact));
+        let opted_out = client.opted_out || state.opt_out.iter().any(|c| same_contact(c, &contact));
         if opted_out {
             reject("opt-out");
             continue;
@@ -990,7 +1003,11 @@ pub fn plan_campaign(input: &PlanInput) -> Plan {
         rechazados: rejected.len(),
         por_motivo,
     };
-    Plan { queue, rejected, stats }
+    Plan {
+        queue,
+        rejected,
+        stats,
+    }
 }
 
 #[cfg(test)]
@@ -1010,8 +1027,7 @@ mod tests {
 
     fn base_options() -> Options {
         Options {
-            template: "Hola {nombre}, te escribo por {tema}. Han pasado {dias} días."
-                .to_string(),
+            template: "Hola {nombre}, te escribo por {tema}. Han pasado {dias} días.".to_string(),
             cooldown_days: 30.0,
             max_per_day: 20,
             quiet_hours: QuietHours {
@@ -1229,7 +1245,11 @@ mod tests {
         for m in &plan.queue {
             let parts = DateTime::parse(&m.scheduled_at).unwrap().local_parts();
             let h = parts.hour as f64 + parts.minute as f64 / 60.0;
-            assert!((9.0..20.0).contains(&h), "fuera de la ventana 09:00-20:00: {}", m.scheduled_at);
+            assert!(
+                (9.0..20.0).contains(&h),
+                "fuera de la ventana 09:00-20:00: {}",
+                m.scheduled_at
+            );
             assert_eq!(parts.day, 15);
         }
 
@@ -1272,7 +1292,11 @@ mod tests {
         for i in 1..times.len() {
             let gap = (times[i] - times[i - 1]) as f64 / 1000.0;
             assert!(times[i] > times[i - 1], "scheduledAt debe ser creciente");
-            assert!((40.0..=180.0).contains(&gap), "gap {}s fuera de [40,180]", gap);
+            assert!(
+                (40.0..=180.0).contains(&gap),
+                "gap {}s fuera de [40,180]",
+                gap
+            );
         }
         // random 0.5 => 40 + 0.5 * (180 - 40) = 110 s exactos.
         assert_eq!((times[1] - times[0]) as f64 / 1000.0, 110.0);
@@ -1292,7 +1316,11 @@ mod tests {
             .collect();
         for j in 1..t2.len() {
             let gap = (t2[j] - t2[j - 1]) as f64 / 1000.0;
-            assert!((40.0..=180.0).contains(&gap), "gap {}s fuera de [40,180]", gap);
+            assert!(
+                (40.0..=180.0).contains(&gap),
+                "gap {}s fuera de [40,180]",
+                gap
+            );
         }
     }
 
@@ -1412,8 +1440,16 @@ mod tests {
             ..PlanInput::default()
         });
         assert_eq!(plan.queue.len(), 2);
-        assert!(plan.queue[0].photo.as_deref().unwrap().ends_with("573001112233.jpg"));
-        assert!(plan.queue[1].photo.as_deref().unwrap().ends_with("Beto.png"));
+        assert!(plan.queue[0]
+            .photo
+            .as_deref()
+            .unwrap()
+            .ends_with("573001112233.jpg"));
+        assert!(plan.queue[1]
+            .photo
+            .as_deref()
+            .unwrap()
+            .ends_with("Beto.png"));
         assert_eq!(plan.rejected.len(), 1);
         assert_eq!(plan.rejected[0].reason, "sin foto");
 

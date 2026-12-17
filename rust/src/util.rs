@@ -3,11 +3,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Normaliza un destinatario: recorta, colapsa espacios y compacta números.
+/// Normaliza un destinatario: recorta, colapsa espacios y compacta números
+/// (misma semántica que `normalizeTo` de lib.js).
 pub fn normalize_to(input: &str) -> String {
     let t = input.split_whitespace().collect::<Vec<_>>().join(" ");
-    if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '+' || c == ' ' || c == '-') {
-        return t.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
+    if !t.is_empty()
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || c == '+' || c == ' ')
+    {
+        return t.chars().filter(|c| *c != ' ').collect();
     }
     t
 }
@@ -37,7 +41,10 @@ pub fn error_code_for(text: &str) -> &'static str {
         "WA_FILE_NOT_FOUND"
     } else if t.contains("timeout") || t.contains("timed out") {
         "WA_TIMEOUT"
-    } else if t.contains("isn't connected") || t.contains("is not connected") || t.contains("no está conectado") {
+    } else if t.contains("isn't connected")
+        || t.contains("is not connected")
+        || t.contains("no está conectado")
+    {
         "WA_BROWSER_NOT_CONNECTED"
     } else if t.contains("falta el parámetro") {
         "WA_PARAM_MISSING"
@@ -85,7 +92,9 @@ pub fn valid_file_path(p: &str, max_bytes: u64) -> Result<u64, String> {
 fn strip_trailing_time(s: &str) -> String {
     let t = s.trim_end();
     let mut base = t;
-    for suf in ["a.m.", "p.m.", "a. m.", "p. m.", "A.M.", "P.M.", "AM", "PM", "am", "pm"] {
+    for suf in [
+        "a.m.", "p.m.", "a. m.", "p. m.", "A.M.", "P.M.", "AM", "PM", "am", "pm",
+    ] {
         if base.to_lowercase().ends_with(&suf.to_lowercase()) {
             base = base[..base.len() - suf.len()].trim_end();
             break;
@@ -187,7 +196,10 @@ pub fn is_forbidden_path(p: &str) -> bool {
 /// por número de contacto (solo dígitos) o por nombre normalizado.
 pub fn resolve_media(media_dir: &Path, contact: &str, name: &str) -> Result<PathBuf, String> {
     if !media_dir.exists() {
-        return Err(format!("La carpeta de medios no existe: {}", media_dir.display()));
+        return Err(format!(
+            "La carpeta de medios no existe: {}",
+            media_dir.display()
+        ));
     }
     let exts = ["jpg", "jpeg", "png", "webp"];
     let mut files: Vec<PathBuf> = fs::read_dir(media_dir)
@@ -201,7 +213,10 @@ pub fn resolve_media(media_dir: &Path, contact: &str, name: &str) -> Result<Path
         })
         .collect();
     if files.is_empty() {
-        return Err(format!("No hay fotos (jpg/png/webp) en {}", media_dir.display()));
+        return Err(format!(
+            "No hay fotos (jpg/png/webp) en {}",
+            media_dir.display()
+        ));
     }
     files.sort();
     let digits: String = contact.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -251,11 +266,23 @@ mod tests {
 
     #[test]
     fn error_codes() {
-        assert_eq!(error_code_for("Ventana de WhatsApp no encontrada"), "WA_APP_NOT_OPEN");
-        assert_eq!(error_code_for("El chat abierto no parece ser X"), "WA_CHAT_MISMATCH");
-        assert_eq!(error_code_for("No existe el archivo: C:/x.pdf"), "WA_FILE_NOT_FOUND");
+        assert_eq!(
+            error_code_for("Ventana de WhatsApp no encontrada"),
+            "WA_APP_NOT_OPEN"
+        );
+        assert_eq!(
+            error_code_for("El chat abierto no parece ser X"),
+            "WA_CHAT_MISMATCH"
+        );
+        assert_eq!(
+            error_code_for("No existe el archivo: C:/x.pdf"),
+            "WA_FILE_NOT_FOUND"
+        );
         assert_eq!(error_code_for("TimeoutError: timed out"), "WA_TIMEOUT");
-        assert_eq!(error_code_for("Falta el parámetro \"to\""), "WA_PARAM_MISSING");
+        assert_eq!(
+            error_code_for("Falta el parámetro \"to\""),
+            "WA_PARAM_MISSING"
+        );
         assert_eq!(error_code_for("algo raro"), "WA_ERROR");
     }
 
@@ -281,9 +308,18 @@ mod tests {
 
     #[test]
     fn clean_chat_line_quita_prefijos() {
-        assert_eq!(clean_chat_line("1 unread message Juan 4:15 PM hola"), "Juan 4:15 PM hola");
-        assert_eq!(clean_chat_line("View status Carlos 2:49 PM Me avisa"), "Carlos 2:49 PM Me avisa");
-        assert_eq!(clean_chat_line("2 mensajes no leídos Ana 9:05 a.m. ¿hola?"), "Ana 9:05 a.m. ¿hola?");
+        assert_eq!(
+            clean_chat_line("1 unread message Juan 4:15 PM hola"),
+            "Juan 4:15 PM hola"
+        );
+        assert_eq!(
+            clean_chat_line("View status Carlos 2:49 PM Me avisa"),
+            "Carlos 2:49 PM Me avisa"
+        );
+        assert_eq!(
+            clean_chat_line("2 mensajes no leídos Ana 9:05 a.m. ¿hola?"),
+            "Ana 9:05 a.m. ¿hola?"
+        );
         assert_eq!(clean_chat_line("Juan 10:05 AM"), "Juan");
         assert_eq!(clean_chat_line("Juan 10:05 a.m."), "Juan");
     }

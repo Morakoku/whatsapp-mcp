@@ -1,0 +1,37 @@
+{
+  "normalizeTo": [
+    ["  @Ejemplo1011  ", "@Ejemplo1011"],
+    ["+57   300   000 0000", "+573000000000"],
+    ["Coco   Gorros", "Coco Gorros"],
+    ["+57-300-000", "+57-300-000"],
+    ["", ""]
+  ],
+  "cleanChatLine": [
+    ["1 unread message Juan 4:15 PM hola", "Juan 4:15 PM hola"],
+    ["View status Carlos 2:49 PM Me avisa", "Carlos 2:49 PM Me avisa"],
+    ["2 mensajes no leídos Ana 9:05 a.m. ¿hola?", "Ana 9:05 a.m. ¿hola?"],
+    ["Juan 10:05 AM", "Juan"],
+    ["Contacto 9:05 a.m.", "Contacto"]
+  ],
+  "errorCodeFor": [
+    ["Ventana de WhatsApp no encontrada", "WA_APP_NOT_OPEN"],
+    ["El chat abierto no parece ser X", "WA_CHAT_MISMATCH"],
+    ["No existe el archivo: C:/x.pdf", "WA_FILE_NOT_FOUND"],
+    ["TimeoutError: timed out after 20000 ms", "WA_TIMEOUT"],
+    ["Falta el parámetro \"to\"", "WA_PARAM_MISSING"],
+    ["algo raro", "WA_ERROR"]
+  ],
+  "labels": {
+    "search": { "es": ["Buscar un chat o iniciar uno nuevo", "Buscar"], "en": ["Search or start a new chat", "Search"] },
+    "document": { "es": ["Documento"], "en": ["Document"] },
+    "messageBox": { "es": ["Escribir un mensaje", "Escribe un mensaje"], "en": ["Type a message"] },
+    "you": { "es": ["Tú:", "Tú"], "en": ["You:", "You"] }
+  },
+  "detectLang": [
+    ["Escribir un mensaje y enviar", "es"],
+    ["Type a message to send", "en"],
+    ["Chats sin leer", "es"],
+    ["123456", null],
+    ["", null]
+  ]
+}
