@@ -17,5 +17,6 @@ pub mod metrics;
 pub mod runners;
 pub mod state;
 pub mod tools;
+pub mod uia_app;
 pub mod util;
 pub mod web;
