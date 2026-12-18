@@ -469,7 +469,23 @@ fn uia_run(args: &[&str]) -> Result<String, String> {
         "read" => {
             let to = args.get(1).ok_or("Falta el contacto.")?;
             let last: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(12);
-            app.read_chat(to, last)
+            let scroll: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+            app.read_chat(to, last, scroll)
+        }
+        "chats" => {
+            let limit: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(40);
+            let offset: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+            app.list_chats(limit, offset)
+        }
+        "search" => {
+            let query = args.get(1).ok_or("Falta el texto a buscar.")?;
+            app.search_chats(query)
+        }
+        "openapp" => app.open_app(),
+        "status" => app.status(),
+        "downloadmedia" => {
+            let to = args.get(1).ok_or("Falta el contacto.")?;
+            app.download_media(to)
         }
         "send" => {
             let to = args.get(1).ok_or("Falta el contacto.")?;
@@ -890,7 +906,16 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
             Err(e) => ToolOut::err(e.to_string()),
         },
         "wa_status" => {
-            let app = run_wa(ctx, &["status"], key);
+            // UIA nativa primero (ventana/proceso sin arrancar PowerShell); si no
+            // hay ventana, PowerShell la abre como siempre.
+            let app = if ctx.force_ps {
+                run_wa(ctx, &["status"], key)
+            } else {
+                match run_uia(ctx, &["status"], key) {
+                    Ok(t) => Ok(t),
+                    Err(_) => run_wa(ctx, &["status"], key),
+                }
+            };
             let br = run_browse(ctx, &["status", "--json"], key);
             let app_err = app.is_err();
             let br_err = br.is_err();
@@ -905,7 +930,7 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 ToolOut::ok(util::truncate(&txt, 2500))
             }
         }
-        "wa_open_app" => ToolOut::from_result(run_wa(ctx, &["openapp"], key)),
+        "wa_open_app" => native_or_ps(ctx, &["openapp"], &["openapp"], key),
         "wa_list_chats" => {
             let limit = util::clamp_int(a.get("limit").and_then(Value::as_i64), 1, 100, 40);
             let offset = match a.get("cursor").and_then(Value::as_str) {
@@ -921,11 +946,16 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 _ => a.get("offset").and_then(Value::as_i64).unwrap_or(0).max(0),
             };
             let (ls, os) = (limit.to_string(), offset.to_string());
-            match run_wa(
-                ctx,
-                &["chats", "-Limit", ls.as_str(), "-Offset", os.as_str()],
-                key,
-            ) {
+            let ps_args = ["chats", "-Limit", ls.as_str(), "-Offset", os.as_str()];
+            let listed = if ctx.force_ps {
+                run_wa(ctx, &ps_args, key)
+            } else {
+                match run_uia(ctx, &["chats", ls.as_str(), os.as_str()], key) {
+                    Ok(t) => Ok(t),
+                    Err(_) => run_wa(ctx, &ps_args, key),
+                }
+            };
+            match listed {
                 Ok(text) => {
                     let shown = text.lines().filter(|l| !l.trim().is_empty()).count() as i64;
                     let mut out = ToolOut::ok(text);
@@ -937,9 +967,12 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 Err(e) => ToolOut::err(e),
             }
         }
-        "wa_search_chats" => {
-            ToolOut::from_result(run_wa(ctx, &["search", "-To", to.as_str()], key))
-        }
+        "wa_search_chats" => native_or_ps(
+            ctx,
+            &["search", to.as_str()],
+            &["search", "-To", to.as_str()],
+            key,
+        ),
         "wa_open_chat" => {
             if ctx.force_ps {
                 ToolOut::from_result(run_wa(ctx, &["open", "-To", to.as_str()], key))
@@ -967,11 +1000,11 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 argv.push("-Scroll");
                 argv.push(sc.as_str());
             }
-            // UIA nativa primero (el scroll aún no está portado); PowerShell de respaldo.
-            let native = if ctx.force_ps || scroll > 0 {
+            // UIA nativa primero (incluido scroll); PowerShell de respaldo.
+            let native = if ctx.force_ps {
                 None
             } else {
-                run_uia(ctx, &["read", to.as_str(), n.as_str()], key).ok()
+                run_uia(ctx, &["read", to.as_str(), n.as_str(), sc.as_str()], key).ok()
             };
             match native {
                 Some(text) => ToolOut::ok(app_read_output(&text, &to, last, fmt)),
@@ -1032,9 +1065,12 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 key,
             )
         }
-        "wa_download_media" => {
-            ToolOut::from_result(run_wa(ctx, &["downloadmedia", "-To", to.as_str()], key))
-        }
+        "wa_download_media" => native_or_ps(
+            ctx,
+            &["downloadmedia", to.as_str()],
+            &["downloadmedia", "-To", to.as_str()],
+            key,
+        ),
         "wa_mark_read" => native_or_ps(
             ctx,
             &["markread", to.as_str()],
@@ -2762,6 +2798,149 @@ mod tests {
         assert!(!out.is_error, "{}", out.text);
         assert!(uia_calls.lock().unwrap().is_empty(), "no debe intentar UIA");
         assert_eq!(ps_calls.lock().unwrap()[0].join(" "), "open -To 3001112233");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn list_chats_usa_uia_y_cae_a_powershell() {
+        let dir = temp_dir("uia-chats");
+        let uia_calls = calls_log();
+        let ps_calls = calls_log();
+        let uia_out: Runner = {
+            let uia_calls = uia_calls.clone();
+            Arc::new(move |args, _key| {
+                uia_calls
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| s.to_string()).collect());
+                Ok("Ana 4:15 PM\nBeto 10:05".to_string())
+            })
+        };
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            uia_out,
+        );
+        let out = dispatch(&ctx, "wa_list_chats", &json!({ "limit": 2 }), "k1");
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains("Ana 4:15 PM"));
+        assert!(
+            ps_calls.lock().unwrap().is_empty(),
+            "no debe usar PowerShell"
+        );
+        assert_eq!(uia_calls.lock().unwrap()[0].join(" "), "chats 2 0");
+
+        // Si UIA falla, PowerShell sigue respondiendo.
+        let ps_fb = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_fb.clone()),
+            recording_runner(calls_log()),
+            recording_uia(calls_log(), true),
+        );
+        let out = dispatch(
+            &ctx,
+            "wa_list_chats",
+            &json!({ "limit": 2, "offset": 4 }),
+            "k2",
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert_eq!(
+            ps_fb.lock().unwrap()[0].join(" "),
+            "chats -Limit 2 -Offset 4"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn search_chats_usa_uia_y_cae_a_powershell() {
+        let dir = temp_dir("uia-search");
+        let uia_calls = calls_log();
+        let ps_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+        let out = dispatch(&ctx, "wa_search_chats", &json!({ "to": "Ana" }), "k1");
+        assert!(!out.is_error, "{}", out.text);
+        assert_eq!(uia_calls.lock().unwrap()[0].join(" "), "search Ana");
+        assert!(ps_calls.lock().unwrap().is_empty());
+
+        let ps_fb = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_fb.clone()),
+            recording_runner(calls_log()),
+            recording_uia(calls_log(), true),
+        );
+        let out = dispatch(&ctx, "wa_search_chats", &json!({ "to": "Ana" }), "k2");
+        assert!(!out.is_error, "{}", out.text);
+        assert_eq!(ps_fb.lock().unwrap()[0].join(" "), "search -To Ana");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_app_y_status_usan_uia_sin_powershell() {
+        let dir = temp_dir("uia-status");
+        let uia_calls = calls_log();
+        let ps_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+        assert!(!dispatch(&ctx, "wa_open_app", &json!({}), "k1").is_error);
+        let st = dispatch(&ctx, "wa_status", &json!({}), "k2");
+        assert!(!st.is_error, "{}", st.text);
+        assert!(st.text.contains("APP: uia ok"), "{}", st.text);
+        assert!(
+            ps_calls.lock().unwrap().is_empty(),
+            "no debe usar PowerShell"
+        );
+        let log: Vec<String> = uia_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert!(log.contains(&"openapp".to_string()), "{log:?}");
+        assert!(log.contains(&"status".to_string()), "{log:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn download_media_y_read_con_scroll_usan_uia() {
+        let dir = temp_dir("uia-media-read");
+        let uia_calls = calls_log();
+        let ps_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+        let dl = dispatch(
+            &ctx,
+            "wa_download_media",
+            &json!({ "to": "3001112233" }),
+            "k1",
+        );
+        assert!(!dl.is_error, "{}", dl.text);
+        let read = dispatch(
+            &ctx,
+            "wa_read_chat",
+            &json!({ "to": "3001112233", "scroll": 2, "last": 5 }),
+            "k2",
+        );
+        assert!(!read.is_error, "{}", read.text);
+        let calls = uia_calls.lock().unwrap();
+        assert_eq!(calls[0].join(" "), "downloadmedia 3001112233");
+        assert_eq!(calls[1].join(" "), "read 3001112233 5 2");
+        assert!(ps_calls.lock().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -25,6 +25,14 @@ fn main() {
                             }
                             Err(e) => println!("error filas: {e}"),
                         }
+                        match app.list_chats(5, 0) {
+                            Ok(chats) => println!("chats (5):\n{chats}"),
+                            Err(e) => println!("error chats: {e}"),
+                        }
+                        match app.status() {
+                            Ok(s) => println!("estado: {s}"),
+                            Err(e) => println!("error estado: {e}"),
+                        }
                         match app.edits(&win) {
                             Ok(edits) => {
                                 println!("edits: {} ({} ms)", edits.len(), t0.elapsed().as_millis())
