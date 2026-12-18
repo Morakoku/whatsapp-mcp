@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Build release (motor Rust)
+        run: cargo build --release --manifest-path rust/Cargo.toml
+
+      - name: Verificar que el tag coincide con package.json
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "El tag $env:GITHUB_REF_NAME no coincide con package.json (v$version). Bump de versión pendiente?"
+          }
+          Write-Host "Tag y versión OK: $env:GITHUB_REF_NAME"
+
+      - name: Calcular SHA256 del binario
+        shell: pwsh
+        run: |
+          $exe = "rust/target/release/whatsapp-mcp.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  whatsapp-mcp.exe" | Set-Content -Path SHA256SUMS.txt -Encoding ascii
+          Get-Content SHA256SUMS.txt
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "SHA256 whatsapp-mcp.exe: $hash"
+
+      - name: Crear GitHub Release con binario y hash
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $exe = "rust/target/release/whatsapp-mcp.exe"
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            # Re-ejecución del workflow: actualiza los assets existentes.
+            gh release upload $tag $exe SHA256SUMS.txt --clobber
+          } else {
+            gh release create $tag $exe SHA256SUMS.txt --title "whatsapp-mcp $tag" --generate-notes
+          }

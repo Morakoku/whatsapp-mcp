@@ -167,7 +167,7 @@ fn build_tools() -> Vec<Value> {
                 "key": { "type": "string", "description": "Clave a escribir, p.ej. \"quietHours.start\" o \"allowlist\"" },
                 "value": { "description": "Valor JSON nuevo (número, texto, booleano, lista u objeto)" }
             }, "required": ["key", "value"], "additionalProperties": false }), false, false),
-        tool("wa_audit_tail", "Últimas líneas de auditoría", "Muestra las últimas entradas de audit/whatsapp-mcp-audit.jsonl (envíos y acciones registradas). Solo lectura.",
+        tool("wa_audit_tail", "Últimas líneas de auditoría", "Muestra las últimas entradas de audit/whatsapp-mcp-audit.jsonl (envíos y acciones registradas), descifrando con DPAPI si la auditoría está cifrada. Solo lectura.",
             json!({ "type": "object", "properties": {
                 "lines": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Cuántas líneas finales devolver (default 20)" }
             }, "additionalProperties": false }), true, false),

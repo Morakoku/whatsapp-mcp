@@ -20,6 +20,8 @@ pub struct Timeouts {
 pub struct AuditCfg {
     pub max_bytes: u64,
     pub keep_files: usize,
+    /// `audit.encrypt`: cifra cada línea de la auditoría con DPAPI de usuario.
+    pub encrypt: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +62,7 @@ impl Default for Config {
             audit: AuditCfg {
                 max_bytes: 5_242_880,
                 keep_files: 3,
+                encrypt: false,
             },
             no_send: false,
             privacy_mode: false,
@@ -148,6 +151,9 @@ pub fn load() -> Config {
         }
         if let Some(v) = t.get("keepFiles").and_then(Value::as_u64) {
             cfg.audit.keep_files = v.max(1) as usize;
+        }
+        if let Some(v) = t.get("encrypt").and_then(Value::as_bool) {
+            cfg.audit.encrypt = v;
         }
     }
     if let Some(v) = raw.get("privacyMode").and_then(Value::as_bool) {
