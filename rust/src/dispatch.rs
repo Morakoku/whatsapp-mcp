@@ -14,6 +14,7 @@ use crate::humanizer::HumanizeOptions;
 use crate::metrics::MetricsLog;
 use crate::runners::{self, Registry};
 use crate::state::{self, IdemEntry, State};
+use crate::uia_app;
 use crate::util;
 use crate::web;
 
@@ -44,6 +45,10 @@ pub struct Ctx {
     pub runner_browse: Runner,
     /// Ejecutor del CLI del navegador cuando el script va por stdin.
     pub runner_browse_stdin: RunnerStdin,
+    /// Ejecutor de UI Automation nativa de la app (inyectable en pruebas).
+    pub runner_uia: Runner,
+    /// `WA_FORCE_PS=1`: no intentar UIA nativa, ir directo a PowerShell.
+    pub force_ps: bool,
     /// Métricas de uso por herramienta (#49).
     pub metrics: Arc<MetricsLog>,
 }
@@ -128,6 +133,9 @@ impl Ctx {
             runners::run_with_input(cmd, browse_timeout, key, &reg_browse_stdin, Some(input))
         });
 
+        let runner_uia: Runner = Arc::new(|args, _key| uia_run(args));
+        let force_ps = uia_app::force_ps();
+
         Ctx {
             cfg,
             state: Arc::new(Mutex::new(st)),
@@ -140,6 +148,8 @@ impl Ctx {
             runner_wa,
             runner_browse,
             runner_browse_stdin,
+            runner_uia,
+            force_ps,
             metrics,
         }
     }
@@ -417,6 +427,16 @@ fn audit(ctx: &Ctx, entry: Value) {
         o.insert("ts".to_string(), json!(DateTime::now().to_iso_utc()));
     }
     if let Ok(line) = serde_json::to_string(&obj) {
+        // audit.encrypt: cada línea va cifrada con DPAPI del usuario (base64).
+        // Si el cifrado falla, no se escribe nada en claro.
+        let line = if ctx.cfg.audit.encrypt {
+            match crate::audit_crypto::encrypt_line(&line) {
+                Ok(enc) => enc,
+                Err(_) => return,
+            }
+        } else {
+            line
+        };
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -431,6 +451,34 @@ fn audit(ctx: &Ctx, entry: Value) {
 
 fn run_wa(ctx: &Ctx, args: &[&str], key: &str) -> Result<String, String> {
     (ctx.runner_wa)(args, key)
+}
+
+fn run_uia(ctx: &Ctx, args: &[&str], key: &str) -> Result<String, String> {
+    (ctx.runner_uia)(args, key)
+}
+
+/// Operación de UI Automation nativa: open/read/send sobre la app de WhatsApp.
+fn uia_run(args: &[&str]) -> Result<String, String> {
+    let app = uia_app::WaApp::new()?;
+    match args.first().copied().unwrap_or("") {
+        "open" => {
+            let to = args.get(1).ok_or("Falta el contacto.")?;
+            let box_name = app.open_chat(to)?;
+            Ok(format!("Chat abierto (UIA): {to} (caja: {box_name})"))
+        }
+        "read" => {
+            let to = args.get(1).ok_or("Falta el contacto.")?;
+            let last: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(12);
+            app.read_chat(to, last)
+        }
+        "send" => {
+            let to = args.get(1).ok_or("Falta el contacto.")?;
+            let text = args.get(2).ok_or("Falta el texto.")?;
+            let dry = args.get(3).copied() == Some("dry");
+            app.send_text(to, text, dry)
+        }
+        op => Err(format!("Operación UIA desconocida: {op}")),
+    }
 }
 
 fn strip_console(out: String) -> String {
@@ -824,7 +872,22 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         "wa_search_chats" => {
             ToolOut::from_result(run_wa(ctx, &["search", "-To", to.as_str()], key))
         }
-        "wa_open_chat" => ToolOut::from_result(run_wa(ctx, &["open", "-To", to.as_str()], key)),
+        "wa_open_chat" => {
+            if ctx.force_ps {
+                ToolOut::from_result(run_wa(ctx, &["open", "-To", to.as_str()], key))
+            } else {
+                // UIA nativa primero; PowerShell como respaldo.
+                match run_uia(ctx, &["open", to.as_str()], key) {
+                    Ok(t) => ToolOut::ok(t),
+                    Err(e) => match run_wa(ctx, &["open", "-To", to.as_str()], key) {
+                        Ok(t) => ToolOut::ok(format!(
+                            "{t}\n(Aviso: UIA nativa falló ({e}); se usó PowerShell.)"
+                        )),
+                        Err(e2) => ToolOut::err(format!("UIA: {e}\nPowerShell: {e2}")),
+                    },
+                }
+            }
+        }
         "wa_read_chat" => {
             let last = util::clamp_int(a.get("last").and_then(Value::as_i64), 1, 50, 12);
             let n = last.to_string();
@@ -836,9 +899,18 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 argv.push("-Scroll");
                 argv.push(sc.as_str());
             }
-            match run_wa(ctx, &argv, key) {
-                Ok(text) => ToolOut::ok(app_read_output(&text, &to, last, fmt)),
-                Err(e) => ToolOut::err(e),
+            // UIA nativa primero (el scroll aún no está portado); PowerShell de respaldo.
+            let native = if ctx.force_ps || scroll > 0 {
+                None
+            } else {
+                run_uia(ctx, &["read", to.as_str(), n.as_str()], key).ok()
+            };
+            match native {
+                Some(text) => ToolOut::ok(app_read_output(&text, &to, last, fmt)),
+                None => match run_wa(ctx, &argv, key) {
+                    Ok(text) => ToolOut::ok(app_read_output(&text, &to, last, fmt)),
+                    Err(e) => ToolOut::err(e),
+                },
             }
         }
         "wa_reply" => {
@@ -887,7 +959,23 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
             if dry {
                 argv.push("-DryRun");
             }
-            ToolOut::from_result(run_wa(ctx, &argv, key))
+            // UIA nativa primero; si falla ANTES de enviar, PowerShell de respaldo.
+            let mut native: Option<ToolOut> = None;
+            if !ctx.force_ps {
+                let mode = if dry { "dry" } else { "real" };
+                match run_uia(ctx, &["send", to.as_str(), text, mode], key) {
+                    Ok(t) => native = Some(ToolOut::ok(t)),
+                    // El mensaje pudo salir: no reenviar por la otra vía.
+                    Err(e) if e.starts_with(uia_app::MAYBE_SENT_PREFIX) => {
+                        native = Some(ToolOut::err(e))
+                    }
+                    Err(_) => {}
+                }
+            }
+            match native {
+                Some(out) => out,
+                None => ToolOut::from_result(run_wa(ctx, &argv, key)),
+            }
         }
         "wa_send_file" => {
             let caption = a.get("caption").and_then(Value::as_str).unwrap_or("");
@@ -1113,17 +1201,17 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         "wa_audit_tail" => {
             let n = util::clamp_int(a.get("lines").and_then(Value::as_i64), 1, 500, 20) as usize;
             let file = ctx.data_dir.join("whatsapp-mcp-audit.jsonl");
-            match std::fs::read_to_string(&file) {
-                Ok(txt) => {
-                    let all: Vec<&str> = txt.lines().filter(|l| !l.trim().is_empty()).collect();
-                    if all.is_empty() {
-                        ToolOut::ok("(auditoría vacía)")
-                    } else {
-                        let start = all.len().saturating_sub(n);
-                        ToolOut::ok(all[start..].join("\n"))
-                    }
-                }
-                Err(_) => ToolOut::ok("(sin auditoría todavía)"),
+            // Descifra con DPAPI las líneas cifradas (audit.encrypt) y deja las viejas en claro.
+            let all = crate::audit_crypto::read_lines(&file);
+            if all.is_empty() {
+                ToolOut::ok(if file.exists() {
+                    "(auditoría vacía)"
+                } else {
+                    "(sin auditoría todavía)"
+                })
+            } else {
+                let start = all.len().saturating_sub(n);
+                ToolOut::ok(all[start..].join("\n"))
             }
         }
         "wa_idem_clear" => {
@@ -1344,7 +1432,8 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         });
     }
 
-    if real_send && !out.is_error {
+    if (real_send && !out.is_error) || (real_send && out.text.contains(uia_app::MAYBE_SENT_PREFIX))
+    {
         register_send(ctx, &to);
     }
     if is_send && !dry {
@@ -1471,8 +1560,31 @@ mod tests {
             runner_wa: wa,
             runner_browse: br,
             runner_browse_stdin: stdin,
+            runner_uia: Arc::new(|_args, _key| Err("UIA no disponible (prueba)".to_string())),
+            force_ps: false,
             metrics: Arc::new(MetricsLog::load(dir.join("wa-metrics.json"))),
         }
+    }
+
+    fn test_ctx_uia(dir: &std::path::Path, wa: Runner, br: Runner, uia: Runner) -> Ctx {
+        let mut ctx = test_ctx(dir, wa, br);
+        ctx.runner_uia = uia;
+        ctx
+    }
+
+    /// Runner UIA falso que registra las operaciones y puede fallar.
+    fn recording_uia(calls: Arc<Mutex<Vec<Vec<String>>>>, fail: bool) -> Runner {
+        Arc::new(move |args, _key| {
+            calls
+                .lock()
+                .unwrap()
+                .push(args.iter().map(|s| s.to_string()).collect());
+            if fail {
+                Err("UIA no disponible (prueba)".to_string())
+            } else {
+                Ok("uia ok".to_string())
+            }
+        })
     }
 
     fn sent_calls(calls: &Arc<Mutex<Vec<Vec<String>>>>) -> usize {
@@ -2392,6 +2504,149 @@ mod tests {
         dry["dryRun"] = json!(true);
         let out = dispatch(&ctx, "waweb_reply", &dry, "k2");
         assert!(!out.is_error, "{}", out.text);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_chat_usa_uia_sin_llamar_a_powershell() {
+        let dir = temp_dir("uia-open");
+        let uia_calls = calls_log();
+        let ps_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+        let out = dispatch(&ctx, "wa_open_chat", &json!({ "to": "@Dayanna1011" }), "k1");
+        assert!(!out.is_error, "{}", out.text);
+        assert_eq!(uia_calls.lock().unwrap()[0].join(" "), "open @Dayanna1011");
+        assert!(
+            ps_calls.lock().unwrap().is_empty(),
+            "no debe usar PowerShell"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn si_uia_falla_cae_a_powershell() {
+        let dir = temp_dir("uia-fallback");
+        let uia_calls = calls_log();
+        let ps_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), true),
+        );
+        let out = dispatch(&ctx, "wa_open_chat", &json!({ "to": "3001112233" }), "k1");
+        assert!(!out.is_error, "{}", out.text);
+        assert_eq!(uia_calls.lock().unwrap().len(), 1);
+        assert_eq!(ps_calls.lock().unwrap()[0].join(" "), "open -To 3001112233");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn force_ps_salta_uia() {
+        let dir = temp_dir("uia-force");
+        let uia_calls = calls_log();
+        let ps_calls = calls_log();
+        let mut ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+        ctx.force_ps = true;
+        let out = dispatch(&ctx, "wa_open_chat", &json!({ "to": "3001112233" }), "k1");
+        assert!(!out.is_error, "{}", out.text);
+        assert!(uia_calls.lock().unwrap().is_empty(), "no debe intentar UIA");
+        assert_eq!(ps_calls.lock().unwrap()[0].join(" "), "open -To 3001112233");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn send_dryrun_por_uia_no_llama_a_powershell() {
+        let dir = temp_dir("uia-send-dry");
+        let uia_calls = calls_log();
+        let ps_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+        let out = dispatch(
+            &ctx,
+            "wa_send_text",
+            &json!({ "to": "3001112233", "text": "hola", "dryRun": true }),
+            "k1",
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert_eq!(
+            uia_calls.lock().unwrap()[0].join(" "),
+            "send 3001112233 hola dry"
+        );
+        assert!(ps_calls.lock().unwrap().is_empty());
+        assert!(
+            ctx.state.lock().unwrap().contacts.is_empty(),
+            "dryRun no registra envío"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn send_que_pudo_salir_no_se_reintenta_por_powershell() {
+        let dir = temp_dir("uia-maybe-sent");
+        let ps_calls = calls_log();
+        let uia: Runner =
+            Arc::new(|_args, _key| Err(format!("{} Enter falló", uia_app::MAYBE_SENT_PREFIX)));
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            uia,
+        );
+        let out = dispatch(
+            &ctx,
+            "wa_send_text",
+            &json!({ "to": "3001112233", "text": "hola", "confirm": true }),
+            "k1",
+        );
+        assert!(out.is_error);
+        assert!(out.text.contains("pudo enviarse"));
+        assert!(
+            ps_calls.lock().unwrap().is_empty(),
+            "no debe duplicar el envío"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn auditoria_cifrada_con_dpapi_y_descifrable_desde_tail() {
+        let dir = temp_dir("audit-enc");
+        let mut ctx = test_ctx(
+            &dir,
+            recording_runner(calls_log()),
+            recording_runner(calls_log()),
+        );
+        ctx.cfg.audit.encrypt = true;
+        audit(
+            &ctx,
+            json!({ "tool": "wa_send_text", "to": "+573001234567", "marca": "secreta" }),
+        );
+        let raw = std::fs::read_to_string(dir.join("whatsapp-mcp-audit.jsonl")).unwrap();
+        assert!(!raw.contains("secreta"), "no debe quedar en claro: {raw}");
+        assert!(
+            !raw.contains("3001234567"),
+            "no debe quedar el número: {raw}"
+        );
+        let plain = crate::audit_crypto::decrypt_line(raw.lines().next().unwrap()).unwrap();
+        assert!(plain.contains("secreta") && plain.contains("3001234567"));
+
+        let tail = dispatch(&ctx, "wa_audit_tail", &json!({}), "k1");
+        assert!(tail.text.contains("secreta"), "{}", tail.text);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

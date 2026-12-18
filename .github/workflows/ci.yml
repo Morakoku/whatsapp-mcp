@@ -11,16 +11,23 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [18, 20, 22]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: ${{ matrix.node-version }}
       - name: Syntax check (todos los módulos)
         run: npm run check
       - name: Unit tests
         run: npm test
+      # El parseo de PowerShell y el smoke test no dependen de Node:
+      # se ejecutan una sola vez (Node 20) para no triplicar el tiempo del job.
       - name: Parse wa.ps1
+        if: matrix.node-version == 20
         shell: powershell
         run: |
           $tokens = $null; $errors = $null
@@ -28,6 +35,7 @@ jobs:
           if ($errors -and $errors.Count) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
           Write-Host "wa.ps1: sintaxis OK"
       - name: Smoke test MCP (initialize + tools/list)
+        if: matrix.node-version == 20
         shell: pwsh
         run: |
           $lines = @('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}','{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
@@ -61,3 +69,23 @@ jobs:
           $tools = ($out[1] | ConvertFrom-Json).result.tools
           if ($tools.Count -lt 14) { throw "pocas herramientas: $($tools.Count)" }
           Write-Host "MCP Rust OK: $($tools.Count) herramientas"
+
+  # Auditoría de vulnerabilidades conocidas (RustSec) sobre rust/Cargo.lock.
+  # Falla (exit != 0) si hay advisories de vulnerabilidad sin resolver.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo-audit
+        id: cargo-audit-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          # Sube el número final (v1 -> v2) para refrescar la herramienta.
+          key: cargo-audit-${{ runner.os }}-v1
+      - name: Instalar cargo-audit
+        if: steps.cargo-audit-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --locked
+      - name: Auditar dependencias (RustSec)
+        run: cargo audit --file rust/Cargo.lock

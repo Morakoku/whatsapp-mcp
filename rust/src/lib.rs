@@ -7,6 +7,7 @@
 //! `wa-config.json` y `audit/`).
 
 pub mod assistant;
+pub mod audit_crypto;
 pub mod campaign;
 pub mod config;
 pub mod dispatch;

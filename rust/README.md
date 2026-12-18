@@ -51,11 +51,17 @@ Port a Rust de la lógica de `whatsapp-mcp`. El motor Rust es el vigente (conect
 
 ## UIA nativa
 
-`src/uia_app.rs` accede a UI Automation directamente (crate `uiautomation`) sin lanzar PowerShell. Prueba rápida en vivo:
+`src/uia_app.rs` accede a UI Automation directamente (crate `uiautomation`) sin lanzar PowerShell: ventana, filas de chat, buscador, caja de mensaje, apertura de chat, lectura de mensajes y envío de texto (el `dryRun` escribe y borra sin enviar). `dispatch.rs` usa la vía nativa para `wa_open_chat`, `wa_read_chat` y `wa_send_text`, y cae a `wa.ps1` si falla; `WA_FORCE_PS=1` fuerza PowerShell.
+
+Prueba rápida en vivo (solo lectura, no envía nada):
 
 ```powershell
 cargo run -- --uia-smoke
 ```
+
+## Auditoría cifrada (DPAPI)
+
+Con `"audit": { "encrypt": true }` en `wa-config.json`, cada línea de `audit/whatsapp-mcp-audit.jsonl` se guarda cifrada con DPAPI del usuario (solo esa cuenta de Windows puede descifrarla). `wa_audit_tail` la descifra al mostrarla y `cargo run -- --audit-decrypt` la vuelca en claro por stdout.
 
 ## Uso
 
