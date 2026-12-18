@@ -22,6 +22,15 @@ pub const MAYBE_SENT_PREFIX: &str = "[pudo enviarse]";
 /// Plazo para que el buscador asiente el filtro o aparezca el composer.
 const WAIT_MS: u64 = 8000;
 
+/// Corte horizontal entre la lista de chats/paneles (izquierda) y el chat (derecha).
+const CHAT_AREA_X: i32 = 350;
+
+/// Alto aproximado de la cabecera del chat, relativo al borde superior de la ventana.
+const HEADER_HEIGHT: i32 = 160;
+
+/// Etiquetas del menú (⋮) de la cabecera del chat, en inglés y español.
+const CHAT_MENU_LABELS: &[&str] = &["Menu", "Menú", "More options", "Más opciones"];
+
 /// `WA_FORCE_PS=1`: no intentar UI Automation nativa, ir directo a PowerShell.
 pub fn force_ps() -> bool {
     std::env::var("WA_FORCE_PS")
@@ -133,6 +142,24 @@ impl WaApp {
             .ok_or_else(|| "No se encontró la caja de mensaje.".to_string())
     }
 
+    /// Todos los descendientes de un tipo de control (lista vacía si no hay).
+    fn elements_of(
+        &self,
+        root: &UIElement,
+        ct: ControlType,
+        depth: u32,
+        timeout: u64,
+    ) -> Vec<UIElement> {
+        self.automation
+            .create_matcher()
+            .from_ref(root)
+            .control_type(ct)
+            .depth(depth)
+            .timeout(timeout)
+            .find_all()
+            .unwrap_or_default()
+    }
+
     /// Escribe en un Edit: primero ValuePattern y, si no queda, foco + teclas reales.
     /// Devuelve cómo se escribió (`value` o `keys`).
     pub fn set_text(&self, el: &UIElement, text: &str) -> Result<&'static str, String> {
@@ -176,30 +203,35 @@ impl WaApp {
         self.send_keys("{enter}")
     }
 
-    /// Activa una fila de chat: Invoke, SelectionItem, ExpandCollapse, Legacy o clic.
-    pub fn activate_row(&self, row: &UIElement) -> Result<&'static str, String> {
-        if let Ok(p) = row.get_pattern::<UIInvokePattern>() {
+    /// Activa un elemento: Invoke, SelectionItem, ExpandCollapse, Legacy o clic.
+    pub fn activate_element(&self, el: &UIElement) -> Result<&'static str, String> {
+        if let Ok(p) = el.get_pattern::<UIInvokePattern>() {
             if p.invoke().is_ok() {
                 return Ok("invoke");
             }
         }
-        if let Ok(p) = row.get_pattern::<UISelectionItemPattern>() {
+        if let Ok(p) = el.get_pattern::<UISelectionItemPattern>() {
             if p.select().is_ok() {
                 return Ok("select");
             }
         }
-        if let Ok(p) = row.get_pattern::<UIExpandCollapsePattern>() {
+        if let Ok(p) = el.get_pattern::<UIExpandCollapsePattern>() {
             if p.expand().is_ok() {
                 return Ok("expand");
             }
         }
-        if let Ok(p) = row.get_pattern::<UILegacyIAccessiblePattern>() {
+        if let Ok(p) = el.get_pattern::<UILegacyIAccessiblePattern>() {
             if p.do_default_action().is_ok() {
                 return Ok("legacy");
             }
         }
-        row.click().map_err(|e| e.to_string())?;
+        el.click().map_err(|e| e.to_string())?;
         Ok("mouse")
+    }
+
+    /// Activa una fila de chat (compatibilidad: misma lógica que [`Self::activate_element`]).
+    pub fn activate_row(&self, row: &UIElement) -> Result<&'static str, String> {
+        self.activate_element(row)
     }
 
     /// Abre el chat del contacto con el buscador y devuelve el nombre de la caja de mensaje.
@@ -271,48 +303,64 @@ impl WaApp {
         Ok(label)
     }
 
-    /// Lee los últimos mensajes visibles del chat (Groups con hora en el panel derecho).
-    pub fn read_chat(&self, contact: &str, last: usize) -> Result<String, String> {
-        self.open_chat(contact)?;
-        std::thread::sleep(Duration::from_millis(500));
-        let win = self.window()?;
-        let groups = self
-            .automation
-            .create_matcher()
-            .from_ref(&win)
-            .control_type(ControlType::Group)
-            .depth(30)
-            .timeout(3000)
-            .find_all()
-            .map_err(|e| e.to_string())?;
-        let mut msgs: Vec<(i32, String)> = Vec::new();
+    /// Grupos de mensaje visibles en el panel derecho (burbujas y estados de recibo),
+    /// ordenados de arriba a abajo.
+    fn message_groups(&self, win: &UIElement) -> Vec<MsgGroup> {
+        let groups = self.elements_of(win, ControlType::Group, 30, 3000);
+        let mut out: Vec<MsgGroup> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for g in &groups {
-            let name = name_of(g);
-            if name.is_empty() || is_status_name(&name) {
+        for g in groups {
+            let name = name_of(&g);
+            if name.is_empty() {
                 continue;
             }
-            let rect = match g.get_bounding_rectangle() {
-                Ok(r) => r,
-                Err(_) => continue,
+            let Ok(rect) = g.get_bounding_rectangle() else {
+                continue;
             };
-            if rect.get_left() < 400 || rect.get_right() <= rect.get_left() {
+            if rect.get_left() < CHAT_AREA_X || rect.get_right() <= rect.get_left() {
                 continue;
             }
             let n = collapse_ws(&name);
-            // Mensajes llevan hora; los contenedores agrupan varios (>2 horas).
-            if !has_time(&n) || time_count(&n) > 2 {
+            // Los mensajes llevan hora; los contenedores agrupan varias (>2 horas).
+            if !is_status_name(&n) && (!has_time(&n) || time_count(&n) > 2) {
                 continue;
             }
             if !seen.insert((n.clone(), rect.get_top())) {
                 continue;
             }
-            msgs.push((rect.get_top(), n));
+            out.push(MsgGroup {
+                name: n,
+                y: rect.get_top(),
+                el: g,
+            });
         }
-        msgs.sort_by_key(|(y, _)| *y);
+        out.sort_by_key(|g| g.y);
+        out
+    }
+
+    /// Último mensaje real del chat (sin contar los estados de recibo).
+    fn last_message_group(&self, win: &UIElement) -> Result<MsgGroup, String> {
+        self.message_groups(win)
+            .into_iter()
+            .rev()
+            .find(|g| !is_status_name(&g.name))
+            .ok_or_else(|| "No se encontraron mensajes en el chat.".to_string())
+    }
+
+    /// Lee los últimos mensajes visibles del chat (Groups con hora en el panel derecho).
+    pub fn read_chat(&self, contact: &str, last: usize) -> Result<String, String> {
+        self.open_chat(contact)?;
+        std::thread::sleep(Duration::from_millis(500));
+        let win = self.window()?;
+        let msgs: Vec<String> = self
+            .message_groups(&win)
+            .into_iter()
+            .filter(|g| !is_status_name(&g.name))
+            .map(|g| g.name)
+            .collect();
         let take = last.max(1);
         let start = msgs.len().saturating_sub(take);
-        let lines: Vec<String> = msgs[start..].iter().map(|(_, n)| n.clone()).collect();
+        let lines: Vec<String> = msgs[start..].to_vec();
         if lines.is_empty() {
             Ok("(sin mensajes visibles legibles)".to_string())
         } else {
@@ -372,6 +420,464 @@ impl WaApp {
         std::thread::sleep(Duration::from_millis(800));
         Ok(format!("Mensaje enviado a {contact} (UIA)."))
     }
+
+    // --- Operaciones de chat portadas de wa.ps1 ---
+
+    /// Botón de la cabecera del chat por etiqueta (Menu, Search…).
+    fn header_button(&self, win: &UIElement, labels: &[&str]) -> Option<UIElement> {
+        let bottom = header_bottom(win);
+        self.elements_of(win, ControlType::Button, 25, 400)
+            .into_iter()
+            .find(|b| {
+                let Ok(r) = b.get_bounding_rectangle() else {
+                    return false;
+                };
+                r.get_width() > 0
+                    && r.get_left() >= CHAT_AREA_X
+                    && r.get_top() <= bottom
+                    && label_matches(&name_of(b), labels)
+            })
+    }
+
+    /// El bloque más ancho de la cabecera que no es un botón genérico (contacto/grupo).
+    fn header_main_element(&self, win: &UIElement) -> Option<UIElement> {
+        let bottom = header_bottom(win);
+        let mut best: Option<(i32, UIElement)> = None;
+        for ct in [
+            ControlType::Button,
+            ControlType::Group,
+            ControlType::Pane,
+            ControlType::Text,
+        ] {
+            for e in self.elements_of(win, ct, 25, 300) {
+                let Ok(r) = e.get_bounding_rectangle() else {
+                    continue;
+                };
+                if r.get_width() <= 0 || r.get_left() < CHAT_AREA_X || r.get_top() > bottom {
+                    continue;
+                }
+                let n = name_of(&e);
+                if n.is_empty() || generic_header_name(&n) {
+                    continue;
+                }
+                if best
+                    .as_ref()
+                    .map(|(w, _)| r.get_width() > *w)
+                    .unwrap_or(true)
+                {
+                    best = Some((r.get_width(), e));
+                }
+            }
+        }
+        best.map(|(_, e)| e)
+    }
+
+    /// Menú contextual abierto del mensaje (Menu o el primer MenuItem).
+    fn context_menu(&self, win: &UIElement) -> Option<UIElement> {
+        for m in self.elements_of(win, ControlType::Menu, 25, 300) {
+            if label_matches(
+                &name_of(&m),
+                &["Menu", "Menú", "Context menu", "Menú contextual"],
+            ) {
+                return Some(m);
+            }
+        }
+        self.elements_of(win, ControlType::MenuItem, 25, 300)
+            .into_iter()
+            .next()
+    }
+
+    /// Opción del menú contextual por etiqueta.
+    fn menu_item(&self, win: &UIElement, labels: &[&str]) -> Option<UIElement> {
+        self.elements_of(win, ControlType::MenuItem, 25, 300)
+            .into_iter()
+            .find(|e| label_matches(&name_of(e), labels))
+    }
+
+    /// Pulsa una opción del menú contextual (espera a que aparezca).
+    fn click_menu_item(&self, win: &UIElement, labels: &[&str]) -> Result<(), String> {
+        let item = wait_until(3000, 200, || self.menu_item(win, labels))
+            .ok_or_else(|| format!("No se encontró la opción del menú: {}", labels.join(" / ")))?;
+        self.activate_element(&item).map(|_| ())
+    }
+
+    /// Abre el menú del último mensaje: clic derecho en la burbuja o botón de opciones.
+    fn open_last_message_menu(&self, win: &UIElement) -> Result<(), String> {
+        let g = self.last_message_group(win)?;
+        let _ = g.el.right_click();
+        std::thread::sleep(Duration::from_millis(500));
+        if self.context_menu(win).is_some() {
+            return Ok(());
+        }
+        let btn = self
+            .elements_of(&g.el, ControlType::Button, 8, 300)
+            .into_iter()
+            .find(|b| {
+                label_matches(
+                    &name_of(b),
+                    &[
+                        "Menu",
+                        "Menú",
+                        "Message options",
+                        "Opciones del mensaje",
+                        "More options",
+                        "Más opciones",
+                    ],
+                )
+            });
+        if let Some(btn) = btn {
+            let _ = self.activate_element(&btn);
+            if wait_until(2500, 200, || self.context_menu(win)).is_some() {
+                return Ok(());
+            }
+        }
+        Err("No se pudo abrir el menú del último mensaje.".to_string())
+    }
+
+    /// ¿Algún descendiente del participante dice admin/administrador?
+    fn has_admin_child(&self, row: &UIElement) -> bool {
+        self.elements_of(row, ControlType::Text, 6, 0)
+            .iter()
+            .any(|t| {
+                let n = name_of(t).to_lowercase();
+                n.contains("admin") || n.contains("administrador")
+            })
+    }
+
+    /// Abre el chat y lo marca como leído (menú del header → Mark as read).
+    pub fn mark_read(&self, contact: &str) -> Result<String, String> {
+        self.open_chat(contact)?;
+        let win = self.window()?;
+        let Some(menu) = self.header_button(&win, CHAT_MENU_LABELS) else {
+            return Ok(format!(
+                "No se encontró el menú del header; abrir el chat ya lo marca como leído: {contact}"
+            ));
+        };
+        self.activate_element(&menu)?;
+        std::thread::sleep(Duration::from_millis(400));
+        if let Some(item) = wait_until(2500, 200, || {
+            self.menu_item(&win, &["Mark as read", "Marcar como leído"])
+        }) {
+            self.activate_element(&item)?;
+            return Ok(format!("Chat marcado como leído: {contact} (UIA)."));
+        }
+        let unread = self.menu_item(&win, &["Mark as unread", "Marcar como no leído"]);
+        let _ = self.send_keys("{esc}");
+        Ok(if unread.is_some() {
+            format!("El chat {contact} ya estaba marcado como leído.")
+        } else {
+            format!(
+                "No se encontró la opción en el menú; abrir el chat ya lo marca como leído: {contact}"
+            )
+        })
+    }
+
+    /// Abre la info del grupo y lista participantes (admin marcado con [admin]).
+    pub fn group_info(&self, contact: &str) -> Result<String, String> {
+        self.open_chat(contact)?;
+        let win = self.window()?;
+        let hdr = self
+            .header_main_element(&win)
+            .ok_or("No se encontró el encabezado del chat para abrir la info.")?;
+        self.activate_element(&hdr)?;
+        let rows = wait_until(WAIT_MS, 250, || {
+            let mut list: Vec<(String, i32, bool)> = Vec::new();
+            for ct in [ControlType::ListItem, ControlType::DataItem] {
+                for e in self.elements_of(&win, ct, 30, 250) {
+                    let Ok(r) = e.get_bounding_rectangle() else {
+                        continue;
+                    };
+                    let n = collapse_ws(&name_of(&e));
+                    if n.is_empty() || r.get_width() <= 0 || r.get_left() < CHAT_AREA_X {
+                        continue;
+                    }
+                    let child_admin = self.has_admin_child(&e);
+                    list.push((n, r.get_top(), child_admin));
+                }
+            }
+            if list.is_empty() {
+                None
+            } else {
+                Some(list)
+            }
+        });
+        // El contador "N participantes" marca dónde empieza la lista real.
+        let mut min_y = 0;
+        let mut found_min = false;
+        for ct in [
+            ControlType::ListItem,
+            ControlType::DataItem,
+            ControlType::Text,
+        ] {
+            if found_min {
+                break;
+            }
+            for e in self.elements_of(&win, ct, 30, 250) {
+                let n = collapse_ws(&name_of(&e));
+                if is_participants_count(&n) {
+                    if let Ok(r) = e.get_bounding_rectangle() {
+                        min_y = r.get_top();
+                        found_min = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // Cerrar el panel de info (Close/Cerrar dentro del panel o Esc).
+        let close = self
+            .elements_of(&win, ControlType::Button, 30, 250)
+            .into_iter()
+            .find(|b| {
+                let n = name_of(b);
+                (n == "Close" || n == "Cerrar")
+                    && b.get_bounding_rectangle()
+                        .map(|r| r.get_width() > 0 && r.get_left() >= CHAT_AREA_X)
+                        .unwrap_or(false)
+            });
+        match close {
+            Some(b) => {
+                let _ = self.activate_element(&b);
+            }
+            None => {
+                let _ = self.send_keys("{esc}");
+            }
+        }
+        let Some(rows) = rows else {
+            return Err(
+                "No se encontró la lista de participantes (¿es un grupo? ¿se abrió el panel?)."
+                    .to_string(),
+            );
+        };
+        let lines = group_participant_lines(&rows, min_y);
+        if lines.is_empty() {
+            Ok("(sin participantes legibles; prueba wa.ps1 dump -To \"<grupo>\")".to_string())
+        } else {
+            Ok(lines.join("\n"))
+        }
+    }
+
+    /// Busca un texto dentro del chat abierto y devuelve las coincidencias visibles.
+    pub fn search_in_chat(
+        &self,
+        contact: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<String, String> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err("Falta el texto a buscar dentro del chat.".to_string());
+        }
+        self.open_chat(contact)?;
+        let win = self.window()?;
+        let btn = self
+            .header_button(&win, &["Search", "Buscar"])
+            .ok_or("No se encontró la lupa (Search) del header del chat.")?;
+        self.activate_element(&btn)?;
+        let header = header_bottom(&win);
+        let box_el = wait_until(5000, 200, || {
+            self.elements_of(&win, ControlType::Edit, 12, 250)
+                .into_iter()
+                .find(|e| {
+                    e.get_bounding_rectangle()
+                        .map(|r| {
+                            r.get_width() > 0
+                                && r.get_top() <= header
+                                && r.get_left() >= CHAT_AREA_X
+                        })
+                        .unwrap_or(false)
+                })
+        })
+        .ok_or("No apareció el buscador dentro del chat.")?;
+        box_el.set_focus().map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(200));
+        self.set_text(&box_el, query)?;
+        let results = wait_until(4000, 200, || {
+            let mut list: Vec<(String, i32)> = Vec::new();
+            for ct in [
+                ControlType::ListItem,
+                ControlType::DataItem,
+                ControlType::Group,
+            ] {
+                for e in self.elements_of(&win, ct, 30, 250) {
+                    let Ok(r) = e.get_bounding_rectangle() else {
+                        continue;
+                    };
+                    let n = collapse_ws(&name_of(&e));
+                    if n.is_empty()
+                        || r.get_width() <= 0
+                        || r.get_left() < CHAT_AREA_X
+                        || r.get_top() < header
+                        || n.chars().count() > 300
+                    {
+                        continue;
+                    }
+                    list.push((n, r.get_top()));
+                }
+            }
+            if list.is_empty() {
+                None
+            } else {
+                Some(list)
+            }
+        });
+        // Cerrar la búsqueda.
+        let _ = self.send_keys("{esc}");
+        std::thread::sleep(Duration::from_millis(250));
+        let still = self
+            .elements_of(&win, ControlType::Edit, 12, 250)
+            .iter()
+            .any(|e| {
+                e.get_bounding_rectangle()
+                    .map(|r| r.get_top() <= header)
+                    .unwrap_or(false)
+            });
+        if still {
+            let _ = self.send_keys("{esc}");
+        }
+        match results {
+            None => Ok(format!("(sin resultados para '{query}')")),
+            Some(list) => Ok(pick_search_hits(&list, query, limit.max(1)).join("\n")),
+        }
+    }
+
+    /// Responde citando el último mensaje. En `dry_run` escribe y descarta.
+    pub fn reply(&self, contact: &str, text: &str, dry_run: bool) -> Result<String, String> {
+        if text.trim().is_empty() {
+            return Err("Falta el texto de la respuesta.".to_string());
+        }
+        self.open_chat(contact)?;
+        let win = self.window()?;
+        self.open_last_message_menu(&win)?;
+        self.click_menu_item(&win, &["Reply", "Responder"])?;
+        let edit = wait_until(6000, 200, || self.message_edit(&win).ok())
+            .ok_or("No se encontró la caja de mensaje tras pulsar Responder.")?;
+        edit.set_focus().map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(250));
+        self.set_text(&edit, text)?;
+        std::thread::sleep(Duration::from_millis(300));
+        if dry_run {
+            let _ = self.send_keys("{esc}");
+            let _ = self.send_keys("{esc}");
+            return Ok(format!("DryRun: respuesta a {contact} no enviada."));
+        }
+        self.press_enter().map_err(|e| {
+            format!("{MAYBE_SENT_PREFIX} falló Enter tras escribir la respuesta: {e}")
+        })?;
+        std::thread::sleep(Duration::from_millis(800));
+        Ok(format!("Respuesta enviada a {contact} (UIA)."))
+    }
+
+    /// Reenvía el último mensaje de `contact` al chat `target`.
+    pub fn forward(&self, contact: &str, target: &str) -> Result<String, String> {
+        let target = target.trim();
+        if target.is_empty() {
+            return Err("Falta el chat destino del reenvío.".to_string());
+        }
+        self.open_chat(contact)?;
+        let win = self.window()?;
+        self.open_last_message_menu(&win)?;
+        self.click_menu_item(&win, &["Forward", "Reenviar"])?;
+        let fsearch = wait_until(8000, 200, || {
+            self.elements_of(&win, ControlType::Edit, 20, 250)
+                .into_iter()
+                .find(|e| {
+                    let Ok(r) = e.get_bounding_rectangle() else {
+                        return false;
+                    };
+                    if r.get_width() <= 0 {
+                        return false;
+                    }
+                    let n = name_of(e).to_lowercase();
+                    !(n.starts_with("type a message") || n.starts_with("escribir un mensaje"))
+                })
+        })
+        .ok_or("No apareció el diálogo de reenvío.")?;
+        fsearch.set_focus().map_err(|e| e.to_string())?;
+        self.set_text(&fsearch, target)?;
+        let _row = wait_until(6000, 200, || {
+            self.chat_rows(&win)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|r| name_matches(&name_of(r), target))
+        })
+        .ok_or_else(|| format!("No se encontró el destino '{target}' en el diálogo de reenvío."))?;
+        self.send_keys("{down}")?;
+        std::thread::sleep(Duration::from_millis(250));
+        self.press_enter()?;
+        std::thread::sleep(Duration::from_millis(900));
+        // Si el diálogo quedó abierto, pulsar su botón de enviar (está sobre el composer).
+        let composer_top = self
+            .message_edit(&win)
+            .ok()
+            .and_then(|e| e.get_bounding_rectangle().ok())
+            .map(|r| r.get_top())
+            .unwrap_or(i32::MAX);
+        let send = self
+            .elements_of(&win, ControlType::Button, 25, 250)
+            .into_iter()
+            .find(|b| {
+                let Ok(r) = b.get_bounding_rectangle() else {
+                    return false;
+                };
+                r.get_width() > 0
+                    && r.get_top() < composer_top - 80
+                    && label_matches(&name_of(b), &["Send", "Enviar"])
+            });
+        if let Some(send) = send {
+            let _ = self.activate_element(&send);
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        Ok(format!("Último mensaje reenviado a {target} (UIA)."))
+    }
+
+    /// Borra el último mensaje. En `dry_run` abre el diálogo y lo cancela.
+    pub fn delete_message(&self, contact: &str, dry_run: bool) -> Result<String, String> {
+        self.open_chat(contact)?;
+        let win = self.window()?;
+        self.open_last_message_menu(&win)?;
+        self.click_menu_item(&win, &["Delete", "Eliminar"])?;
+        std::thread::sleep(Duration::from_millis(400));
+        if dry_run {
+            let _ = self.send_keys("{esc}");
+            let _ = self.send_keys("{esc}");
+            return Ok(format!("DryRun: no se borró nada del chat {contact}."));
+        }
+        if let Some(radio) = wait_until(3000, 200, || {
+            self.elements_of(&win, ControlType::RadioButton, 20, 250)
+                .into_iter()
+                .find(|e| {
+                    label_matches(&name_of(e), &["Delete for everyone", "Eliminar para todos"])
+                })
+        }) {
+            let _ = self.activate_element(&radio);
+        }
+        let confirm = wait_until(4000, 200, || {
+            self.elements_of(&win, ControlType::Button, 20, 250)
+                .into_iter()
+                .find(|e| {
+                    let n = name_of(e);
+                    n == "Delete" || n == "Eliminar"
+                })
+        })
+        .ok_or("No apareció el diálogo de confirmación de borrado.")?;
+        self.activate_element(&confirm)?;
+        std::thread::sleep(Duration::from_millis(800));
+        Ok("Último mensaje borrado (UIA).".to_string())
+    }
+}
+
+/// Grupo de mensaje visible (burbuja con hora) del panel derecho.
+struct MsgGroup {
+    name: String,
+    y: i32,
+    el: UIElement,
+}
+
+/// Borde inferior aproximado de la cabecera del chat.
+fn header_bottom(win: &UIElement) -> i32 {
+    win.get_bounding_rectangle()
+        .map(|r| r.get_top() + HEADER_HEIGHT)
+        .unwrap_or(HEADER_HEIGHT)
 }
 
 /// Nombre visible de un elemento (vacío si falla).
@@ -519,6 +1025,216 @@ pub fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// ¿El nombre coincide con alguna etiqueta (igual o como prefijo, sin distinguir mayúsculas)?
+pub fn label_matches(name: &str, labels: &[&str]) -> bool {
+    let n = name.trim().to_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    labels.iter().any(|l| {
+        let l = l.to_lowercase();
+        n == l || n.starts_with(&l)
+    })
+}
+
+/// Nombres genéricos de la cabecera que no identifican al contacto (igual que wa.ps1).
+pub fn generic_header_name(name: &str) -> bool {
+    const GENERIC: &[&str] = &[
+        "Search",
+        "Buscar",
+        "Menu",
+        "Menú",
+        "Video call",
+        "Llamada de vídeo",
+        "Voice call",
+        "Llamada de voz",
+        "Back",
+        "Atrás",
+        "Attach",
+        "Adjuntar",
+        "Emoji",
+        "Sticker",
+        "Stickers",
+        "Send",
+        "Enviar",
+        "Microphone",
+        "Micrófono",
+        "New chat",
+        "Nuevo chat",
+        "Profile photo",
+        "Foto de perfil",
+        "Communities",
+        "Comunidades",
+        "Status",
+        "Estados",
+        "Channels",
+        "Canales",
+        "Settings",
+        "Ajustes",
+        "Archived",
+        "Archivados",
+        "Close",
+        "Cerrar",
+        "Dismiss",
+        "Descartar",
+        "More options",
+        "Más opciones",
+        "Add participant",
+        "Añadir participante",
+        "Group info",
+        "Información del grupo",
+        "Forward",
+        "Reenviar",
+        "Reply",
+        "Responder",
+        "Delete",
+        "Eliminar",
+        "Download",
+        "Descargar",
+        "Chat",
+        "Conversation",
+        "Conversación",
+        "WhatsApp",
+    ];
+    let n = name.trim().to_lowercase();
+    GENERIC.iter().any(|g| g.to_lowercase() == n)
+}
+
+/// Fila del panel de info de grupo que no es un participante (menús, acciones…).
+pub fn group_info_skip(name: &str) -> bool {
+    const SKIP: &[&str] = &[
+        "Add participant",
+        "Añadir participante",
+        "Invite via link",
+        "Invitar mediante enlace",
+        "Group settings",
+        "Ajustes del grupo",
+        "Exit group",
+        "Salir del grupo",
+        "Media",
+        "Archivos",
+        "Links",
+        "Enlaces",
+        "Muted",
+        "Silenciado",
+        "Search",
+        "Buscar",
+        "Close",
+        "Cerrar",
+        "Back",
+        "Atrás",
+        "View all",
+        "Ver todo",
+        "Notifications",
+        "Notificaciones",
+        "Starred",
+        "Destacados",
+        "Stickers",
+        "GIF",
+        "Polls",
+        "Encuestas",
+        "Events",
+        "Eventos",
+        "Contacts",
+        "Contactos",
+    ];
+    let n = name.trim().to_lowercase();
+    SKIP.iter().any(|p| n.starts_with(&p.to_lowercase()))
+}
+
+/// ¿Es la fila del contador "N participantes" / "N participants"?
+pub fn is_participants_count(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    let digits: String = n.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return false;
+    }
+    let rest = n[digits.len()..].trim_start();
+    rest.starts_with("participant") || rest.starts_with("participante")
+}
+
+/// Quita marcas de admin del nombre y dice si las tenía.
+pub fn clean_participant(name: &str) -> (String, bool) {
+    let mut s = name.trim().to_string();
+    let mut is_admin = false;
+    for marker in ["group admin", "administrador del grupo", "admin"] {
+        loop {
+            let lower = s.to_lowercase();
+            let Some(i) = lower.find(marker) else {
+                break;
+            };
+            is_admin = true;
+            let bytes = s.as_bytes();
+            let mut start = i;
+            while start > 0 && matches!(bytes[start - 1], b' ' | b',' | b'\t') {
+                start -= 1;
+            }
+            let mut end = i + marker.len();
+            while end < s.len() && matches!(bytes[end], b' ' | b'.' | b',' | b'\t') {
+                end += 1;
+            }
+            s.replace_range(start..end, " ");
+        }
+    }
+    (collapse_ws(&s), is_admin)
+}
+
+/// Líneas de participantes del panel de grupo: filtra, deduplica y marca admins.
+pub fn group_participant_lines(rows: &[(String, i32, bool)], min_y: i32) -> Vec<String> {
+    let mut sorted: Vec<&(String, i32, bool)> = rows.iter().collect();
+    sorted.sort_by_key(|(_, y, _)| *y);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (name, y, child_admin) in sorted {
+        if *y < min_y {
+            continue;
+        }
+        let n = collapse_ws(name);
+        if n.is_empty() || is_participants_count(&n) || group_info_skip(&n) {
+            continue;
+        }
+        let (clean, admin_in_name) = clean_participant(&n);
+        if clean.is_empty() || !seen.insert(clean.clone()) {
+            continue;
+        }
+        let tag = if admin_in_name || *child_admin {
+            " [admin]"
+        } else {
+            ""
+        };
+        out.push(format!("{clean}{tag}"));
+        if out.len() >= 300 {
+            break;
+        }
+    }
+    out
+}
+
+/// Elige resultados de búsqueda: primero los que mencionan la consulta, sin
+/// repetir y con tope; si ninguno la menciona, devuelve todos.
+pub fn pick_search_hits(results: &[(String, i32)], query: &str, limit: usize) -> Vec<String> {
+    let q = normalize_name(query);
+    let mut hits: Vec<&(String, i32)> = results
+        .iter()
+        .filter(|(n, _)| !q.is_empty() && normalize_name(n).contains(&q))
+        .collect();
+    if hits.is_empty() {
+        hits = results.iter().collect();
+    }
+    hits.sort_by_key(|(_, y)| *y);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (n, _) in hits {
+        if seen.insert(n.clone()) {
+            out.push(n.clone());
+        }
+        if out.len() >= limit.max(1) {
+            break;
+        }
+    }
+    out
+}
+
 /// Reintenta `f` hasta que devuelva algo o venza el plazo.
 pub fn wait_until<T>(
     timeout_ms: u64,
@@ -643,5 +1359,79 @@ mod tests {
         assert!(!text_written("Hola", "Adiós"));
         assert!(text_written("😀", "😀")); // solo emoji: no verificable → no bloquea
         assert!(text_written("Hola", "")); // caja ilegible: no bloquear
+    }
+
+    #[test]
+    fn etiquetas_de_menu_coinciden_por_igualdad_o_prefijo() {
+        assert!(label_matches("Menu", &["Menu"]));
+        assert!(label_matches("More options", &["Menu", "More options"]));
+        assert!(label_matches("Mark as read today", &["Mark as read"]));
+        assert!(label_matches("marcar como leído", &["Marcar como leído"]));
+        assert!(!label_matches("", &["Menu"]));
+        assert!(!label_matches("Search", &["Menu"]));
+    }
+
+    #[test]
+    fn nombres_genericos_del_header_no_identifican_al_contacto() {
+        assert!(generic_header_name("Search"));
+        assert!(generic_header_name("Más opciones"));
+        assert!(!generic_header_name("María José"));
+    }
+
+    #[test]
+    fn participantes_de_grupo_se_filtran_y_marcan_admins() {
+        let rows = vec![
+            ("Media".to_string(), 10, false),
+            ("5 participants".to_string(), 20, false),
+            ("Ana Pérez, admin".to_string(), 30, false),
+            ("Beto".to_string(), 40, true),
+            ("Ana Pérez".to_string(), 50, false), // duplicado tras limpiar
+            ("Exit group".to_string(), 60, false),
+            ("Carla Group admin".to_string(), 70, false),
+        ];
+        let lines = group_participant_lines(&rows, 20);
+        assert_eq!(
+            lines,
+            vec!["Ana Pérez [admin]", "Beto [admin]", "Carla [admin]"]
+        );
+        // Con min_y alto se descartan las filas de arriba.
+        assert!(group_participant_lines(&rows, 80).is_empty());
+    }
+
+    #[test]
+    fn contador_de_participantes_y_limpieza_de_nombres() {
+        assert!(is_participants_count("5 participants"));
+        assert!(is_participants_count("12 participantes"));
+        assert!(!is_participants_count("participants"));
+        assert!(!is_participants_count("Ana"));
+        assert_eq!(clean_participant("Ana, admin"), ("Ana".to_string(), true));
+        assert_eq!(clean_participant("Beto"), ("Beto".to_string(), false));
+        assert_eq!(
+            clean_participant("Grupo Administrador del grupo"),
+            ("Grupo".to_string(), true)
+        );
+        assert!(group_info_skip("Añadir participante"));
+        assert!(group_info_skip("Buscar"));
+        assert!(!group_info_skip("Ana"));
+    }
+
+    #[test]
+    fn resultados_de_busqueda_prefieren_la_consulta_y_no_repten() {
+        let results = vec![
+            ("Beto 4:15".to_string(), 30),
+            ("factura 42 Ana".to_string(), 20),
+            ("factura 42 Ana".to_string(), 10),
+            ("Carla".to_string(), 40),
+        ];
+        assert_eq!(
+            pick_search_hits(&results, "factura", 5),
+            vec!["factura 42 Ana"]
+        );
+        assert_eq!(
+            pick_search_hits(&results, "zzz", 2),
+            vec!["factura 42 Ana", "Beto 4:15"]
+        );
+        assert_eq!(pick_search_hits(&results, "zzz", 10).len(), 3);
+        assert!(pick_search_hits(&[], "x", 3).is_empty());
     }
 }

@@ -51,13 +51,21 @@ Port a Rust de la lógica de `whatsapp-mcp`. El motor Rust es el vigente (conect
 
 ## UIA nativa
 
-`src/uia_app.rs` accede a UI Automation directamente (crate `uiautomation`) sin lanzar PowerShell: ventana, filas de chat, buscador, caja de mensaje, apertura de chat, lectura de mensajes y envío de texto (el `dryRun` escribe y borra sin enviar). `dispatch.rs` usa la vía nativa para `wa_open_chat`, `wa_read_chat` y `wa_send_text`, y cae a `wa.ps1` si falla; `WA_FORCE_PS=1` fuerza PowerShell.
+`src/uia_app.rs` accede a UI Automation directamente (crate `uiautomation`) sin lanzar PowerShell: ventana, filas de chat, buscador, caja de mensaje, apertura de chat, lectura de mensajes, envío de texto (el `dryRun` escribe y borra sin enviar), marcar leído, info de grupo, búsqueda dentro del chat, responder citando, reenviar y borrar el último mensaje. `dispatch.rs` usa la vía nativa para `wa_open_chat`, `wa_read_chat`, `wa_send_text`, `wa_reply`, `wa_forward`, `wa_delete_message`, `wa_search_in_chat`, `wa_mark_read` y `wa_group_info`, y cae a `wa.ps1` si falla; `WA_FORCE_PS=1` fuerza PowerShell. `wa_delete_message` exige `confirmDelete:true` y su `dryRun` nunca cae a PowerShell (jamás borraría de verdad).
 
 Prueba rápida en vivo (solo lectura, no envía nada):
 
 ```powershell
 cargo run -- --uia-smoke
 ```
+
+## Envío de campañas planificadas
+
+`wa_campaign_send` (#46) envía la cola ya planificada por `wa_campaign_plan` (`queue`): respeta `scheduledAt` (espera la pausa humana si no supera `maxWaitSeconds`, 300 s por defecto), aplica el cooldown por contacto y el cupo diario de `campaign-state.json` (`cooldownDays` 30, `maxPerDay` 20), procesa como máximo 10 mensajes por llamada (`maxBatch`) y se detiene ante un fallo devolviendo el progreso parcial. Exige `confirm:true` para enviar; `dryRun:true` escribe y borra sin enviar ni tocar el estado. Cada envío real actualiza `campaign-state.json` (y el estado de límites `wa-state.json`); solo envía texto (`photo` se ignora: usa `wa_send_file`).
+
+### Programación con cron (#50)
+
+No hay automatizaciones creadas. Para ejecutarla periódicamente se usaría el MCP `automation`: una automatización recurrente (p. ej. cada 10 minutos en horario laboral) cuyo prompt llame a `wa_campaign_send` con la cola guardada en un archivo y `{"confirm": true, "maxBatch": 10}`; cada disparo procesa un lote, respeta `scheduledAt` y los límites, y actualiza el estado, así que las siguientes ejecuciones retoman el resto de la cola sin repetir contactos. Alternativa: un job único a la hora del primer `scheduledAt`. Del cron se encargaría el MCP `automation`; este repo no toca el sistema.
 
 ## Auditoría cifrada (DPAPI)
 

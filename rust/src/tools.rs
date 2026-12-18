@@ -112,10 +112,11 @@ fn build_tools() -> Vec<Value> {
             }, "required": ["to", "text"], "additionalProperties": false }), false, true),
         tool("wa_forward", "Reenviar último mensaje", "Reenvía el último mensaje del chat \"to\" al chat \"target\". Acción real e irreversible (no se puede deshacer).",
             json!({ "type": "object", "properties": { "to": to_param(), "target": target_param() }, "required": ["to", "target"], "additionalProperties": false }), false, true),
-        tool("wa_delete_message", "Borrar último mensaje", "Borra el último mensaje del chat (para todos si WhatsApp lo permite). Irreversible: exige confirmDelete:true.",
+        tool("wa_delete_message", "Borrar último mensaje", "Borra el último mensaje del chat (para todos si WhatsApp lo permite). Irreversible: exige confirmDelete:true. dryRun:true abre el diálogo de borrado y lo cancela sin borrar.",
             json!({ "type": "object", "properties": {
                 "to": to_param(),
-                "confirmDelete": { "type": "boolean", "description": "Debe ser true: confirma que quieres borrar el mensaje" }
+                "confirmDelete": { "type": "boolean", "description": "Debe ser true: confirma que quieres borrar el mensaje" },
+                "dryRun": { "type": "boolean", "description": "Si es true, muestra qué se borraría y cancela el diálogo sin borrar" }
             }, "required": ["to", "confirmDelete"], "additionalProperties": false }), false, true),
         tool("wa_search_in_chat", "Buscar dentro del chat", "Busca un texto dentro de un chat de la app y devuelve las coincidencias visibles. Solo lectura.",
             json!({ "type": "object", "properties": {
@@ -178,6 +179,16 @@ fn build_tools() -> Vec<Value> {
             json!({ "type": "object", "properties": {
                 "planFile": { "type": "string", "description": "Ruta absoluta del archivo JSON con el plan ({queue:[...]} o lista de mensajes)" }
             }, "required": ["planFile"], "additionalProperties": false }), false, false),
+        tool("wa_campaign_send", "Enviar campaña planificada", "Envía la cola YA planificada de wa_campaign_plan respetando scheduledAt (pausas humanas), el cooldown y el límite diario de campaign-state.json. Procesa un lote pequeño por llamada y se detiene si un envío falla (devuelve el progreso parcial). Solo envía texto: photo se ignora (usa wa_send_file). dryRun:true escribe y borra sin enviar; confirm:true para enviar de verdad.",
+            json!({ "type": "object", "properties": {
+                "queue": { "type": "array", "description": "Cola de wa_campaign_plan: array de {contact, text, scheduledAt, ...} (o el plan completo {queue:[...]})", "items": { "type": "object" } },
+                "dryRun": extra["dryRun"].clone(),
+                "confirm": extra["confirm"].clone(),
+                "maxBatch": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Máximo de mensajes en este lote (default y tope: 10)" },
+                "maxWaitSeconds": { "type": "integer", "minimum": 0, "maximum": 3600, "description": "Máxima espera por scheduledAt antes de parar el lote (default 300)" },
+                "cooldownDays": { "type": "number", "minimum": 0, "description": "Días de cooldown por contacto según campaign-state.json (default 30)" },
+                "maxPerDay": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Máximo de mensajes de campaña hoy (default 20)" }
+            }, "required": ["queue"], "additionalProperties": false }), false, true),
         tool("waweb_open", "Abrir pestaña de WhatsApp Web", "Asegura una pestaña propia de WhatsApp Web en Edge (misma sesión, sin QR) y la deja abierta. Úsala antes de las demás waweb_*.", no_params.clone(), false, false),
         tool("waweb_status", "Estado del navegador y la pestaña", "Reporta el estado del navegador conectado (browse status) y si existe la pestaña de WhatsApp Web, con su id, URL y si está ocupada. Solo lectura.", no_params.clone(), true, false),
         tool("waweb_list_chats", "Listar chats (navegador)", "Lista chats recientes leyendo la base local de WhatsApp Web en la pestaña (funciona en segundo plano). Solo lectura.", no_params.clone(), true, false),
@@ -276,7 +287,7 @@ mod tests {
     #[test]
     fn catalogo_completo_coherente_y_unico() {
         let tools = tools();
-        assert_eq!(tools.len(), 43, "el catálogo debe tener 43 herramientas");
+        assert_eq!(tools.len(), 44, "el catálogo debe tener 44 herramientas");
         let mut names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         let total = names.len();
         names.sort_unstable();
@@ -305,6 +316,7 @@ mod tests {
             "wa_health",
             "wa_unread_summary",
             "wa_campaign_apply",
+            "wa_campaign_send",
             "waweb_send_file",
             "waweb_search_messages",
             "waweb_reply",
@@ -341,6 +353,7 @@ mod tests {
                 || name.starts_with("waweb_send")
                 || name == "wa_reply"
                 || name == "waweb_reply"
+                || name == "wa_campaign_send"
             {
                 assert_eq!(
                     ann["readOnlyHint"], false,
