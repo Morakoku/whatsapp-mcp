@@ -46,8 +46,16 @@ Port a Rust de la lógica de `whatsapp-mcp`. El motor Rust es el vigente (conect
 
 ## Requisitos
 
-- Rust estable (probado con 1.100.1, host `x86_64-pc-windows-gnu`; no requiere Visual Studio).
-- El toolchain GNU necesita `dlltool` (viene en `...\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained`). Si al compilar aparece `error calling dlltool`, agrega esa carpeta al PATH.
+- Rust estable (probado con 1.100.1, host `x86_64-pc-windows-gnu`).
+- El toolchain GNU necesita `as.exe` (MinGW-w64; p. ej. `winget install BrechtSanders.WinLibs.POSIX.UCRT`) y `dlltool` (viene en `...\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained`). Agrega ambas carpetas al PATH si al compilar aparecen errores de `dlltool`.
+
+## UIA nativa
+
+`src/uia_app.rs` accede a UI Automation directamente (crate `uiautomation`) sin lanzar PowerShell. Prueba rápida en vivo:
+
+```powershell
+cargo run -- --uia-smoke
+```
 
 ## Uso
 
