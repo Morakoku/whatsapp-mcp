@@ -363,12 +363,15 @@ function Get-SearchEdit($win) {
     $e = Find-By $win $name $CT::Edit
     if ($e) { return $e }
   }
-  # Fallback: el Edit de la esquina superior izquierda (el buscador pierde el Name cuando tiene texto)
+  # Fallback: el Edit del panel izquierdo, por geometría RELATIVA a la ventana
+  # (el buscador pierde el Name cuando tiene texto y la ventana puede estar en cualquier posición).
+  $wr = $win.Current.BoundingRectangle
   $edits = Find-All-By $win $CT::Edit
   foreach ($e in $edits) {
     try {
       $r = $e.Current.BoundingRectangle
-      if ($r.X -lt 400 -and $r.Y -lt 300) { return $e }
+      if ($r.Width -le 0) { continue }
+      if ($r.X -lt ($wr.X + $wr.Width * 0.45) -and $r.Y -lt ($wr.Y + 260)) { return $e }
     } catch { }
   }
   return $null
@@ -620,14 +623,19 @@ function Open-Chat($win, $contact) {
     if ($delays[$attempt] -gt 0) { Start-Sleep -Milliseconds $delays[$attempt] }
     try {
       Invoke-RateLimit
+      # Asegurar que WhatsApp sea la ventana en primer plano antes de enviar teclas
+      Activate-Wa $win
       $q = $queries[$attempt % $queries.Count]
       $search = Get-SearchEdit $win
       if (-not $search) { throw 'No se encontró el buscador de chats.' }
+      # Limpiar restos de intentos anteriores
+      Set-ElementText $search '' | Out-Null
+      Start-Sleep -Milliseconds 400
       $search.SetFocus()
       Start-Sleep -Milliseconds 250
       Set-ElementText $search $q | Out-Null
       # Esperar a que el FILTRO se asiente: la primera FILA DE CHAT (lleva hora) debe ser el contacto
-      $row = Wait-Until -TimeoutMs 8000 {
+      $settled = Wait-Until -TimeoutMs 8000 {
         $rows = Find-All-By $win $CT::DataItem
         $first = $null
         foreach ($r in $rows) {
@@ -635,16 +643,16 @@ function Open-Chat($win, $contact) {
           try { $nm = $r.Current.Name } catch { }
           if (-not $nm) { continue }
           if ($nm -notmatch '\d{1,2}:\d{2}') { continue }
-          if ($nm -match 'Pinned chat$|Se fijó el chat\.$') { continue }
           $first = $nm
           break
         }
         if ($first -and (Test-NameMatch $first $contact)) { return $true }
         return $null
       }
-      if (-not $row) { throw "El buscador no mostró '$contact' como primer resultado." }
+      if (-not $settled) { throw "El buscador no mostró '$contact' como primer chat." }
+      # Abrir el primer resultado.
       [System.Windows.Forms.SendKeys]::SendWait('{DOWN}')
-      Start-Sleep -Milliseconds 250
+      Start-Sleep -Milliseconds 150
       [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
       # Esperar la caja de mensaje del chat
       $edit = Wait-Until -TimeoutMs 8000 { Get-MessageEdit $win }
