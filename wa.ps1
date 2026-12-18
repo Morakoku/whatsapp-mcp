@@ -626,15 +626,23 @@ function Open-Chat($win, $contact) {
       $search.SetFocus()
       Start-Sleep -Milliseconds 250
       Set-ElementText $search $q | Out-Null
-      # Esperar a que aparezca un resultado que mencione al contacto
-      $row = Wait-Until -TimeoutMs 6000 {
+      # Esperar a que el FILTRO se asiente: la primera FILA DE CHAT (lleva hora) debe ser el contacto
+      $row = Wait-Until -TimeoutMs 8000 {
         $rows = Find-All-By $win $CT::DataItem
+        $first = $null
         foreach ($r in $rows) {
-          try { if (Test-NameMatch $r.Current.Name $contact) { return $r } } catch { }
+          $nm = $null
+          try { $nm = $r.Current.Name } catch { }
+          if (-not $nm) { continue }
+          if ($nm -notmatch '\d{1,2}:\d{2}') { continue }
+          if ($nm -match 'Pinned chat$|Se fijó el chat\.$') { continue }
+          $first = $nm
+          break
         }
+        if ($first -and (Test-NameMatch $first $contact)) { return $true }
         return $null
       }
-      if (-not $row) { throw "No apareció ningún resultado para '$contact' en el buscador." }
+      if (-not $row) { throw "El buscador no mostró '$contact' como primer resultado." }
       [System.Windows.Forms.SendKeys]::SendWait('{DOWN}')
       Start-Sleep -Milliseconds 250
       [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
@@ -1089,8 +1097,8 @@ switch ($Command) {
       }
       if (-not $doc) { throw 'No se encontró la opción Document.' }
       Click-Element $doc | Out-Null
-      # Diálogo nativo de archivo
-      $dlg = Wait-Until -TimeoutMs 12000 {
+      # Diálogo nativo de archivo (puede tardar decenas de segundos la primera vez)
+      $dlg = Wait-Until -TimeoutMs 45000 {
         $children = $AE::RootElement.FindAll($TS::Children, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Window)))
         foreach ($c in $children) {
           try {
@@ -1100,18 +1108,34 @@ switch ($Command) {
         }
         return $null
       }
-      if (-not $dlg) { throw 'No apareció el diálogo de selección de archivo.' }
-      $edits = Find-All-By $dlg $CT::Edit
-      $filenameEdit = $null
-      foreach ($e in $edits) { if ($e.Current.Name -match 'File name|Nombre de archivo') { $filenameEdit = $e; break } }
-      if (-not $filenameEdit -and $edits.Count -gt 0) { $filenameEdit = $edits[$edits.Count - 1] }
-      if (-not $filenameEdit) { throw 'No se encontró el campo de nombre de archivo.' }
-      Set-ElementText $filenameEdit $Path | Out-Null
-      Start-Sleep -Milliseconds 400
-      $openBtn = Find-By $dlg 'Open' $CT::Button
-      if (-not $openBtn) { $openBtn = Find-By $dlg 'Abrir' $CT::Button }
-      if (-not $openBtn) { throw 'No se encontró el botón Open del diálogo.' }
-      Click-Element $openBtn | Out-Null
+      $attached = $false
+      if ($dlg) {
+        $edits = Find-All-By $dlg $CT::Edit
+        $filenameEdit = $null
+        foreach ($e in $edits) { if ($e.Current.Name -match 'File name|Nombre de archivo') { $filenameEdit = $e; break } }
+        if (-not $filenameEdit -and $edits.Count -gt 0) { $filenameEdit = $edits[$edits.Count - 1] }
+        if (-not $filenameEdit) { throw 'No se encontró el campo de nombre de archivo.' }
+        Set-ElementText $filenameEdit $Path | Out-Null
+        Start-Sleep -Milliseconds 400
+        $openBtn = Find-By $dlg 'Open' $CT::Button
+        if (-not $openBtn) { $openBtn = Find-By $dlg 'Abrir' $CT::Button }
+        if (-not $openBtn) { throw 'No se encontró el botón Open del diálogo.' }
+        Click-Element $openBtn | Out-Null
+        $attached = $true
+      } else {
+        # Respaldo: pegar el archivo desde el portapapeles (WhatsApp lo adjunta al pegar un archivo)
+        $editBox = Get-MessageEdit $script:WaWin
+        if (-not $editBox) { throw 'No apareció el diálogo de selección de archivo ni la caja de mensaje.' }
+        Add-Type -AssemblyName System.Windows.Forms
+        $files = New-Object System.Collections.Specialized.StringCollection
+        $files.Add($Path) | Out-Null
+        [System.Windows.Forms.Clipboard]::SetFileDropList($files)
+        $editBox.SetFocus()
+        Start-Sleep -Milliseconds 300
+        Send-Keys '^v'
+        $attached = [bool](Wait-Until -TimeoutMs 8000 { Find-By $script:WaWin 'Send 1 selected' $CT::Button })
+      }
+      if (-not $attached) { throw 'No se pudo adjuntar el archivo (ni diálogo nativo ni portapapeles).' }
       # Esperar la vista previa y el caption opcional
       $preview = Wait-Until -TimeoutMs 12000 {
         $s = Find-By $script:WaWin 'Send 1 selected' $CT::Button

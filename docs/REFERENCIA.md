@@ -241,7 +241,7 @@ Y en tu cliente (ejemplo con el formato `mcpServers` de Claude/Cursor):
 
 ## Límites conocidos
 
-- El envío de archivos por el CLI requiere que el diálogo nativo de archivos sea accesible; en algunos equipos no lo es (se usa el canal navegador u otra herramienta de escritorio).
+- **El envío de archivos desde la app requiere que el diálogo nativo de archivos aparezca** (a veces tarda; timeout de 45 s). Si no aparece, usa otra herramienta de automatización de escritorio o el canal navegador.
 - La lectura de texto en el navegador se hace del DOM renderizado (el contenido de IndexedDB está cifrado por WhatsApp).
 - La automatización de la app de escritorio (UI Automation) requiere Windows. El servidor MCP es estándar (stdio): el agente puede correr en otro sistema, y el modo navegador funciona donde haya un navegador soportado y el CLI `browse`.
 
