@@ -477,8 +477,76 @@ fn uia_run(args: &[&str]) -> Result<String, String> {
             let dry = args.get(3).copied() == Some("dry");
             app.send_text(to, text, dry)
         }
+        "markread" => {
+            let to = args.get(1).ok_or("Falta el contacto.")?;
+            app.mark_read(to)
+        }
+        "groupinfo" => {
+            let to = args.get(1).ok_or("Falta el contacto.")?;
+            app.group_info(to)
+        }
+        "searchchat" => {
+            let to = args.get(1).ok_or("Falta el contacto.")?;
+            let query = args.get(2).ok_or("Falta el texto a buscar.")?;
+            let limit: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(20);
+            app.search_in_chat(to, query, limit)
+        }
+        "reply" => {
+            let to = args.get(1).ok_or("Falta el contacto.")?;
+            let text = args.get(2).ok_or("Falta el texto.")?;
+            let dry = args.get(3).copied() == Some("dry");
+            app.reply(to, text, dry)
+        }
+        "forward" => {
+            let to = args.get(1).ok_or("Falta el contacto.")?;
+            let target = args.get(2).ok_or("Falta el chat destino.")?;
+            app.forward(to, target)
+        }
+        "delete" => {
+            let to = args.get(1).ok_or("Falta el contacto.")?;
+            let dry = args.get(2).copied() == Some("dry");
+            app.delete_message(to, dry)
+        }
         op => Err(format!("Operación UIA desconocida: {op}")),
     }
+}
+
+/// Envío de texto por la app: UIA nativa primero y PowerShell de respaldo.
+/// Un error que pudo haber enviado ya no se reintenta por la otra vía.
+fn app_send(ctx: &Ctx, to: &str, text: &str, dry: bool, key: &str) -> ToolOut {
+    let mut argv = vec!["send", "-To", to, "-Text", text];
+    if dry {
+        argv.push("-DryRun");
+    }
+    if !ctx.force_ps {
+        let mode = if dry { "dry" } else { "real" };
+        match run_uia(ctx, &["send", to, text, mode], key) {
+            Ok(t) => return ToolOut::ok(t),
+            // El mensaje pudo salir: no reenviar por la otra vía.
+            Err(e) if e.starts_with(uia_app::MAYBE_SENT_PREFIX) => return ToolOut::err(e),
+            Err(_) => {}
+        }
+    }
+    ToolOut::from_result(run_wa(ctx, &argv, key))
+}
+
+/// Ejecuta la vía nativa y, si falla antes de completar, cae a PowerShell.
+fn native_or_ps(ctx: &Ctx, uia_args: &[&str], wa_args: &[&str], key: &str) -> ToolOut {
+    if !ctx.force_ps {
+        match run_uia(ctx, uia_args, key) {
+            Ok(t) => return ToolOut::ok(t),
+            Err(e) if e.starts_with(uia_app::MAYBE_SENT_PREFIX) => return ToolOut::err(e),
+            Err(uia_err) => {
+                return match run_wa(ctx, wa_args, key) {
+                    Ok(t) => ToolOut::ok(format!(
+                        "{t}\n(Aviso: UIA nativa falló ({uia_err}); se usó PowerShell.)"
+                    )),
+                    Err(ps_err) => ToolOut::err(format!("UIA: {uia_err}\nPowerShell: {ps_err}")),
+                }
+            }
+        }
+    }
+    ToolOut::from_result(run_wa(ctx, wa_args, key))
 }
 
 fn strip_console(out: String) -> String {
@@ -918,23 +986,40 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
             if dry {
                 argv.push("-DryRun");
             }
-            ToolOut::from_result(run_wa(ctx, &argv, key))
+            let mode = if dry { "dry" } else { "real" };
+            native_or_ps(ctx, &["reply", to.as_str(), text, mode], &argv, key)
         }
-        "wa_forward" => ToolOut::from_result(run_wa(
+        "wa_forward" => native_or_ps(
             ctx,
+            &["forward", to.as_str(), target],
             &["forward", "-To", to.as_str(), "-Target", target],
             key,
-        )),
-        "wa_delete_message" => ToolOut::from_result(run_wa(
-            ctx,
-            &["delete", "-To", to.as_str(), "-ConfirmDelete"],
-            key,
-        )),
+        ),
+        "wa_delete_message" => {
+            if dry {
+                // Un dryRun jamás debe caer a un borrado real por PowerShell.
+                if ctx.force_ps {
+                    ToolOut::err(
+                        "dryRun de wa_delete_message requiere UIA nativa (quita WA_FORCE_PS).",
+                    )
+                } else {
+                    ToolOut::from_result(run_uia(ctx, &["delete", to.as_str(), "dry"], key))
+                }
+            } else {
+                native_or_ps(
+                    ctx,
+                    &["delete", to.as_str(), "real"],
+                    &["delete", "-To", to.as_str(), "-ConfirmDelete"],
+                    key,
+                )
+            }
+        }
         "wa_search_in_chat" => {
             let limit = util::clamp_int(a.get("limit").and_then(Value::as_i64), 1, 40, 20);
             let ls = limit.to_string();
-            ToolOut::from_result(run_wa(
+            native_or_ps(
                 ctx,
+                &["searchchat", to.as_str(), query, ls.as_str()],
                 &[
                     "searchchat",
                     "-To",
@@ -945,38 +1030,24 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                     ls.as_str(),
                 ],
                 key,
-            ))
+            )
         }
         "wa_download_media" => {
             ToolOut::from_result(run_wa(ctx, &["downloadmedia", "-To", to.as_str()], key))
         }
-        "wa_mark_read" => ToolOut::from_result(run_wa(ctx, &["markread", "-To", to.as_str()], key)),
-        "wa_group_info" => {
-            ToolOut::from_result(run_wa(ctx, &["groupinfo", "-To", to.as_str()], key))
-        }
-        "wa_send_text" => {
-            let mut argv = vec!["send", "-To", to.as_str(), "-Text", text];
-            if dry {
-                argv.push("-DryRun");
-            }
-            // UIA nativa primero; si falla ANTES de enviar, PowerShell de respaldo.
-            let mut native: Option<ToolOut> = None;
-            if !ctx.force_ps {
-                let mode = if dry { "dry" } else { "real" };
-                match run_uia(ctx, &["send", to.as_str(), text, mode], key) {
-                    Ok(t) => native = Some(ToolOut::ok(t)),
-                    // El mensaje pudo salir: no reenviar por la otra vía.
-                    Err(e) if e.starts_with(uia_app::MAYBE_SENT_PREFIX) => {
-                        native = Some(ToolOut::err(e))
-                    }
-                    Err(_) => {}
-                }
-            }
-            match native {
-                Some(out) => out,
-                None => ToolOut::from_result(run_wa(ctx, &argv, key)),
-            }
-        }
+        "wa_mark_read" => native_or_ps(
+            ctx,
+            &["markread", to.as_str()],
+            &["markread", "-To", to.as_str()],
+            key,
+        ),
+        "wa_group_info" => native_or_ps(
+            ctx,
+            &["groupinfo", to.as_str()],
+            &["groupinfo", "-To", to.as_str()],
+            key,
+        ),
+        "wa_send_text" => app_send(ctx, &to, text, dry, key),
         "wa_send_file" => {
             let caption = a.get("caption").and_then(Value::as_str).unwrap_or("");
             let mut argv = vec![
@@ -1283,6 +1354,134 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 Err(e) => ToolOut::err(e),
             }
         }
+        "wa_campaign_send" => {
+            let items =
+                match campaign::parse_send_queue(&a.get("queue").cloned().unwrap_or(Value::Null)) {
+                    Ok(v) => v,
+                    Err(e) => return ToolOut::err(e),
+                };
+            if items.is_empty() {
+                return ToolOut::err(
+                    "La cola de campaña está vacía: planifica primero con wa_campaign_plan.",
+                );
+            }
+            if !dry && !confirm {
+                return ToolOut::err(
+                    "Envío bloqueado: pasa dryRun:true para revisar la cola sin enviar, o confirm:true para enviarla.",
+                );
+            }
+            if !dry && ctx.cfg.no_send {
+                return ToolOut::err(
+                    "Envío real bloqueado por --no-send / WA_NO_SEND=1. Usa dryRun:true.",
+                );
+            }
+            let batch =
+                campaign::batch_limit(a.get("maxBatch").and_then(Value::as_i64), items.len());
+            let max_wait_ms = util::clamp_int(
+                a.get("maxWaitSeconds").and_then(Value::as_i64),
+                0,
+                3600,
+                300,
+            ) * 1000;
+            let cooldown_days = a
+                .get("cooldownDays")
+                .and_then(Value::as_f64)
+                .map(|v| v.max(0.0))
+                .unwrap_or(30.0);
+            let max_per_day =
+                util::clamp_int(a.get("maxPerDay").and_then(Value::as_i64), 1, 10_000, 20);
+            let state_file = ctx.data_dir.join("campaign-state.json");
+            let mut cstate = campaign::load_state(&state_file);
+            let _guard = ctx.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut lines: Vec<String> = Vec::new();
+            let mut sent = 0usize;
+            let mut skipped = 0usize;
+            let mut failure: Option<String> = None;
+            for (i, item) in items.iter().take(batch).enumerate() {
+                let label = format!("{}/{} {}", i + 1, batch, item.contact);
+                if !dry {
+                    if campaign::state_is_opt_out(&cstate, &item.contact) {
+                        lines.push(format!("- {label}: omitido (opt-out)"));
+                        skipped += 1;
+                        continue;
+                    }
+                    if campaign::contact_in_cooldown(
+                        &cstate,
+                        &item.contact,
+                        DateTime::now(),
+                        cooldown_days,
+                    ) {
+                        lines.push(format!("- {label}: omitido (cooldown de campaña)"));
+                        skipped += 1;
+                        continue;
+                    }
+                    if campaign::remaining_today(&cstate, DateTime::now(), max_per_day) <= 0 {
+                        lines.push(format!(
+                            "- {label}: no enviado (límite diario de campaña alcanzado)"
+                        ));
+                        break;
+                    }
+                }
+                let wait = campaign::wait_ms(&item.scheduled_at, DateTime::now());
+                if wait > max_wait_ms {
+                    lines.push(format!(
+                        "- {label}: no enviado; programado para {} (espera {}s > máximo {}s)",
+                        item.scheduled_at,
+                        wait / 1000,
+                        max_wait_ms / 1000
+                    ));
+                    break;
+                }
+                if wait > 0 {
+                    std::thread::sleep(Duration::from_millis(wait as u64));
+                }
+                if !dry {
+                    if let Err(e) = check_policy(ctx, &item.contact) {
+                        lines.push(format!("- {label}: no enviado ({e})"));
+                        break;
+                    }
+                    throttle(ctx);
+                }
+                let out = app_send(ctx, &item.contact, &item.text, dry, key);
+                if out.is_error {
+                    lines.push(format!("- {label}: falló: {}", out.text));
+                    if !dry && out.text.contains(uia_app::MAYBE_SENT_PREFIX) {
+                        // El mensaje pudo salir: se registra para no reenviarlo.
+                        register_send(ctx, &item.contact);
+                        campaign::record_send(&mut cstate, &item.contact, DateTime::now());
+                        let _ = campaign::save_state(&state_file, &cstate);
+                    }
+                    failure = Some(out.text);
+                    break;
+                }
+                lines.push(format!(
+                    "- {label}: enviado{}",
+                    if dry { " (dryRun; no se registra)" } else { "" }
+                ));
+                sent += 1;
+                if !dry {
+                    register_send(ctx, &item.contact);
+                    campaign::record_send(&mut cstate, &item.contact, DateTime::now());
+                    if let Err(e) = campaign::save_state(&state_file, &cstate) {
+                        lines.push(format!(
+                            "- aviso: no se pudo guardar campaign-state.json: {e}"
+                        ));
+                    }
+                }
+            }
+            match failure {
+                Some(e) => ToolOut::err(format!(
+                    "Campaña detenida con progreso parcial ({sent} enviado(s), {skipped} omitido(s)): {e}\n{}",
+                    lines.join("\n")
+                )),
+                None => ToolOut::ok(format!(
+                    "Campaña procesada (lote {batch}/{}): {sent} enviado(s), {skipped} omitido(s){}:\n{}",
+                    items.len(),
+                    if dry { " [dryRun]" } else { "" },
+                    lines.join("\n")
+                )),
+            }
+        }
         "waweb_open" => match ensure_tab(ctx, key) {
             Ok(_) => ToolOut::ok("Pestaña de WhatsApp Web lista."),
             Err(e) => ToolOut::err(e),
@@ -1452,6 +1651,7 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 | "wa_config_set"
                 | "wa_idem_clear"
                 | "wa_campaign_apply"
+                | "wa_campaign_send"
                 | "waweb_export_contacts"
                 | "waweb_mark_read"
                 | "waweb_download_media"
@@ -2619,6 +2819,412 @@ mod tests {
             ps_calls.lock().unwrap().is_empty(),
             "no debe duplicar el envío"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn operaciones_de_chat_usan_uia_nativa() {
+        let dir = temp_dir("uia-chat-ops");
+        let uia_calls = calls_log();
+        let ps_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+
+        let out = dispatch(&ctx, "wa_mark_read", &json!({ "to": "3001112233" }), "k1");
+        assert!(!out.is_error, "{}", out.text);
+        let out = dispatch(&ctx, "wa_group_info", &json!({ "to": "@grupo" }), "k2");
+        assert!(!out.is_error, "{}", out.text);
+        let out = dispatch(
+            &ctx,
+            "wa_search_in_chat",
+            &json!({ "to": "3001112233", "query": "factura", "limit": 5 }),
+            "k3",
+        );
+        assert!(!out.is_error, "{}", out.text);
+
+        let log: Vec<String> = uia_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert!(log.contains(&"markread 3001112233".to_string()), "{log:?}");
+        assert!(log.contains(&"groupinfo @grupo".to_string()), "{log:?}");
+        assert!(
+            log.contains(&"searchchat 3001112233 factura 5".to_string()),
+            "{log:?}"
+        );
+        assert!(
+            ps_calls.lock().unwrap().is_empty(),
+            "no debe usar PowerShell"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn markread_cae_a_powershell_si_uia_falla() {
+        let dir = temp_dir("uia-markread-fallback");
+        let ps_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(calls_log(), true),
+        );
+        let out = dispatch(&ctx, "wa_mark_read", &json!({ "to": "3001112233" }), "k1");
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains("Aviso"), "{}", out.text);
+        assert_eq!(
+            ps_calls.lock().unwrap()[0].join(" "),
+            "markread -To 3001112233"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reply_usa_uia_y_respeta_el_gate() {
+        let dir = temp_dir("uia-reply");
+        let uia_calls = calls_log();
+        let ps_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+
+        let blocked = dispatch(
+            &ctx,
+            "wa_reply",
+            &json!({"to":"3001112233","text":"hola"}),
+            "k1",
+        );
+        assert!(blocked.is_error);
+        assert!(
+            uia_calls.lock().unwrap().is_empty(),
+            "no debe ejecutar nada"
+        );
+
+        let dry = dispatch(
+            &ctx,
+            "wa_reply",
+            &json!({"to":"3001112233","text":"hola","dryRun":true}),
+            "k2",
+        );
+        assert!(!dry.is_error, "{}", dry.text);
+        assert_eq!(
+            uia_calls.lock().unwrap()[0].join(" "),
+            "reply 3001112233 hola dry"
+        );
+
+        let real = dispatch(
+            &ctx,
+            "wa_reply",
+            &json!({"to":"3001112233","text":"hola","confirm":true}),
+            "k3",
+        );
+        assert!(!real.is_error, "{}", real.text);
+        assert_eq!(
+            uia_calls.lock().unwrap()[1].join(" "),
+            "reply 3001112233 hola real"
+        );
+        // La verificación posterior lee el chat por PowerShell; nunca reenvía.
+        let ps = ps_calls.lock().unwrap().clone();
+        assert!(ps.iter().all(|c| c[0] == "read"), "{ps:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forward_y_delete_nativos_con_gates() {
+        let dir = temp_dir("uia-fwd-del");
+        let uia_calls = calls_log();
+        let ps_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+
+        let fwd = dispatch(
+            &ctx,
+            "wa_forward",
+            &json!({"to":"3001112233","target":"@destino"}),
+            "k1",
+        );
+        assert!(!fwd.is_error, "{}", fwd.text);
+        assert_eq!(
+            uia_calls.lock().unwrap()[0].join(" "),
+            "forward 3001112233 @destino"
+        );
+
+        let sin_confirmar = dispatch(&ctx, "wa_delete_message", &json!({"to":"3001112233"}), "k2");
+        assert!(sin_confirmar.is_error);
+        assert!(sin_confirmar.text.contains("confirmDelete"));
+
+        let dry = dispatch(
+            &ctx,
+            "wa_delete_message",
+            &json!({"to":"3001112233","confirmDelete":true,"dryRun":true}),
+            "k3",
+        );
+        assert!(!dry.is_error, "{}", dry.text);
+        assert_eq!(
+            uia_calls.lock().unwrap()[1].join(" "),
+            "delete 3001112233 dry"
+        );
+
+        let real = dispatch(
+            &ctx,
+            "wa_delete_message",
+            &json!({"to":"3001112233","confirmDelete":true}),
+            "k4",
+        );
+        assert!(!real.is_error, "{}", real.text);
+        assert_eq!(
+            uia_calls.lock().unwrap()[2].join(" "),
+            "delete 3001112233 real"
+        );
+        assert!(ps_calls.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn delete_dryrun_nunca_cae_a_powershell() {
+        let dir = temp_dir("uia-del-dry-fail");
+        let ps_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(calls_log(), true),
+        );
+        let out = dispatch(
+            &ctx,
+            "wa_delete_message",
+            &json!({"to":"3001112233","confirmDelete":true,"dryRun":true}),
+            "k1",
+        );
+        assert!(out.is_error);
+        assert!(
+            ps_calls.lock().unwrap().is_empty(),
+            "un dryRun jamás debe borrar de verdad"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn campaign_queue(items: &[(&str, &str)]) -> Value {
+        json!(items
+            .iter()
+            .map(|(contact, text)| json!({
+                "contact": contact,
+                "name": "Cliente",
+                "text": text,
+                "scheduledAt": "2000-01-01T00:00:00.000Z"
+            }))
+            .collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn campaign_send_exige_confirm_o_dryrun_y_cola() {
+        let dir = temp_dir("campaign-gate");
+        let uia_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(calls_log()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+        let blocked = dispatch(
+            &ctx,
+            "wa_campaign_send",
+            &json!({"queue": campaign_queue(&[("3001112233", "hola")])}),
+            "k1",
+        );
+        assert!(blocked.is_error);
+        assert!(blocked.text.contains("dryRun"));
+        assert!(uia_calls.lock().unwrap().is_empty());
+
+        let empty = dispatch(
+            &ctx,
+            "wa_campaign_send",
+            &json!({"queue": [], "dryRun": true}),
+            "k2",
+        );
+        assert!(empty.is_error);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn campaign_send_dryrun_escribe_y_no_registra_estado() {
+        let dir = temp_dir("campaign-dry");
+        let uia_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(calls_log()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+        let out = dispatch(
+            &ctx,
+            "wa_campaign_send",
+            &json!({
+                "queue": campaign_queue(&[("3001112233", "hola"), ("3002223344", "hey")]),
+                "dryRun": true
+            }),
+            "k1",
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains("2 enviado(s)"), "{}", out.text);
+        let calls = uia_calls.lock().unwrap().clone();
+        assert_eq!(calls[0].join(" "), "send 3001112233 hola dry");
+        assert_eq!(calls[1].join(" "), "send 3002223344 hey dry");
+        assert!(!dir.join("campaign-state.json").exists());
+        assert!(ctx.state.lock().unwrap().contacts.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn campaign_send_confirm_actualiza_estado_por_envio() {
+        let dir = temp_dir("campaign-real");
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(calls_log()),
+            recording_runner(calls_log()),
+            recording_uia(calls_log(), false),
+        );
+        let out = dispatch(
+            &ctx,
+            "wa_campaign_send",
+            &json!({
+                "queue": campaign_queue(&[("3001112233", "hola"), ("3002223344", "hey")]),
+                "confirm": true
+            }),
+            "k1",
+        );
+        assert!(!out.is_error, "{}", out.text);
+        let st = crate::campaign::load_state(&dir.join("campaign-state.json"));
+        assert_eq!(st.contacts.len(), 2);
+        assert!(st.contacts.contains_key("3001112233"));
+        assert_eq!(
+            ctx.state.lock().unwrap().contacts.len(),
+            2,
+            "también cuenta en wa-state"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn campaign_send_para_al_fallar_y_devuelve_progreso_parcial() {
+        let dir = temp_dir("campaign-fail");
+        let exec = Arc::new(AtomicUsize::new(0));
+        let uia: Runner = {
+            let exec = exec.clone();
+            Arc::new(move |args, _key| {
+                if args.first() == Some(&"send") {
+                    let n = exec.fetch_add(1, Ordering::SeqCst);
+                    if n == 1 {
+                        return Err("falló el segundo".to_string());
+                    }
+                }
+                Ok("uia ok".to_string())
+            })
+        };
+        let ctx = test_ctx_uia(
+            &dir,
+            Arc::new(|args: &[&str], _key: &str| {
+                if args.first() == Some(&"send") {
+                    Err("PowerShell también falló".to_string())
+                } else {
+                    Ok("ok".to_string())
+                }
+            }),
+            recording_runner(calls_log()),
+            uia,
+        );
+        let out = dispatch(
+            &ctx,
+            "wa_campaign_send",
+            &json!({
+                "queue": campaign_queue(&[
+                    ("3001112233", "uno"), ("3002223344", "dos"), ("3003334455", "tres")
+                ]),
+                "confirm": true
+            }),
+            "k1",
+        );
+        assert!(out.is_error);
+        assert!(out.text.contains("progreso parcial"), "{}", out.text);
+        assert!(out.text.contains("1 enviado"), "{}", out.text);
+        let st = crate::campaign::load_state(&dir.join("campaign-state.json"));
+        assert_eq!(st.contacts.len(), 1, "solo el primero quedó registrado");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn campaign_send_respeta_lote_y_limite_diario() {
+        let dir = temp_dir("campaign-batch");
+        let uia_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(calls_log()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+        let contacts: Vec<String> = (0..12).map(|i| format!("30000000{i:02}")).collect();
+        let items: Vec<(&str, &str)> = contacts.iter().map(|c| (c.as_str(), "hola")).collect();
+
+        let out = dispatch(
+            &ctx,
+            "wa_campaign_send",
+            &json!({"queue": campaign_queue(&items), "confirm": true}),
+            "k1",
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert_eq!(uia_calls.lock().unwrap().len(), 10, "máximo 10 por lote");
+
+        // Ya salieron 10 hoy: con maxPerDay 10 un lote nuevo no envía nada.
+        let nuevos: Vec<String> = (12..15).map(|i| format!("30000000{i:02}")).collect();
+        let items2: Vec<(&str, &str)> = nuevos.iter().map(|c| (c.as_str(), "hola")).collect();
+        let out2 = dispatch(
+            &ctx,
+            "wa_campaign_send",
+            &json!({"queue": campaign_queue(&items2), "confirm": true, "maxPerDay": 10}),
+            "k2",
+        );
+        assert!(!out2.is_error, "{}", out2.text);
+        assert!(out2.text.contains("límite diario"), "{}", out2.text);
+        assert_eq!(uia_calls.lock().unwrap().len(), 10);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn campaign_send_para_si_la_espera_supera_el_maximo() {
+        let dir = temp_dir("campaign-wait");
+        let uia_calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(calls_log()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+        let future = json!([{
+            "contact": "3001112233", "text": "hola",
+            "scheduledAt": "2999-01-01T00:00:00.000Z"
+        }]);
+        let out = dispatch(
+            &ctx,
+            "wa_campaign_send",
+            &json!({"queue": future, "confirm": true, "maxWaitSeconds": 1}),
+            "k1",
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains("no enviado"), "{}", out.text);
+        assert!(uia_calls.lock().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -512,8 +512,8 @@ pub struct PlanInput {
 // --- Salida ---
 
 /// Mensaje planificado (aún no enviado).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct QueuedMessage {
     pub contact: String,
     pub name: String,
@@ -705,6 +705,116 @@ pub fn save_state(file: &Path, state: &State) -> Result<PathBuf, String> {
         )
     })?;
     Ok(resolved)
+}
+
+// --- Envío de una campaña ya planificada (#46) ---
+
+/// Tope de mensajes por llamada a `wa_campaign_send` (lote pequeño y humano).
+pub const MAX_BATCH: usize = 10;
+
+/// Lee y valida la cola de envío: el array `queue` de `wa_campaign_plan`
+/// (también acepta el plan completo `{queue:[...]}`).
+pub fn parse_send_queue(value: &serde_json::Value) -> Result<Vec<QueuedMessage>, String> {
+    let arr = value
+        .get("queue")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| value.as_array())
+        .ok_or_else(|| {
+            "Falta el parámetro \"queue\": array de la cola devuelta por wa_campaign_plan."
+                .to_string()
+        })?;
+    let mut out = Vec::new();
+    for (i, item) in arr.iter().enumerate() {
+        let mut msg: QueuedMessage = serde_json::from_value(item.clone())
+            .map_err(|e| format!("Mensaje {} inválido: {e}", i + 1))?;
+        msg.contact = normalize_to(&msg.contact);
+        if msg.contact.is_empty() {
+            return Err(format!("Mensaje {}: falta contact.", i + 1));
+        }
+        if msg.text.trim().is_empty() {
+            return Err(format!("Mensaje {}: falta text.", i + 1));
+        }
+        out.push(msg);
+    }
+    Ok(out)
+}
+
+/// Espera en ms hasta `scheduledAt` (0 si ya pasó o la fecha no es válida).
+pub fn wait_ms(scheduled_at: &str, now: DateTime) -> i64 {
+    DateTime::parse(scheduled_at)
+        .map(|t| (t.ms - now.ms).max(0))
+        .unwrap_or(0)
+}
+
+/// Cuántos mensajes de campaña ya salieron hoy según el estado.
+pub fn sent_today(state: &State, now: DateTime) -> i64 {
+    let today = now.local_day_key();
+    state
+        .contacts
+        .values()
+        .filter(|r| {
+            r.last_at
+                .as_ref()
+                .and_then(Timestamp::to_datetime)
+                .map(|d| d.local_day_key() == today)
+                .unwrap_or(false)
+        })
+        .count() as i64
+}
+
+/// Cupo restante hoy para `max_per_day` (nunca negativo).
+pub fn remaining_today(state: &State, now: DateTime, max_per_day: i64) -> i64 {
+    (max_per_day.max(0) - sent_today(state, now)).max(0)
+}
+
+/// ¿El contacto está en cooldown de campaña (`cooldown_days` desde el último envío)?
+pub fn contact_in_cooldown(
+    state: &State,
+    contact: &str,
+    now: DateTime,
+    cooldown_days: f64,
+) -> bool {
+    let days = if cooldown_days.is_finite() {
+        cooldown_days.max(0.0)
+    } else {
+        30.0
+    };
+    let Some(last) = find_state_contact(state, contact)
+        .and_then(|r| r.last_at.as_ref())
+        .and_then(Timestamp::to_datetime)
+    else {
+        return false;
+    };
+    ((now.ms - last.ms) as f64) < days * DAY_MS as f64
+}
+
+/// ¿El contacto está en la lista de opt-out del estado de campaña?
+pub fn state_is_opt_out(state: &State, contact: &str) -> bool {
+    state.opt_out.iter().any(|c| same_contact(c, contact))
+}
+
+/// Registra un envío en el estado de campaña (actualiza el contacto y lastCampaignAt).
+pub fn record_send(state: &mut State, contact: &str, at: DateTime) {
+    let iso = at.to_iso_utc();
+    let key = state
+        .contacts
+        .keys()
+        .find(|k| same_contact(k, contact))
+        .cloned()
+        .unwrap_or_else(|| normalize_to(contact));
+    state.contacts.insert(
+        key,
+        ContactRecord {
+            last_at: Some(Timestamp::Text(iso.clone())),
+        },
+    );
+    state.last_campaign_at = Some(Timestamp::Text(iso));
+}
+
+/// Tamaño efectivo del lote: lo pedido acotado a [1, MAX_BATCH] y al total.
+pub fn batch_limit(requested: Option<i64>, total: usize) -> usize {
+    let n = clamp_int(requested, 1, MAX_BATCH as i64, MAX_BATCH as i64) as usize;
+    n.min(total)
 }
 
 // --- Utilidades del planificador ---
@@ -1459,6 +1569,74 @@ mod tests {
         assert_eq!(plan.rejected[0].reason, "sin foto");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn queue_item(contact: &str, text: &str, scheduled: &str) -> serde_json::Value {
+        serde_json::json!({
+            "contact": contact, "name": "Ana", "text": text, "scheduledAt": scheduled
+        })
+    }
+
+    #[test]
+    fn parse_send_queue_acepta_array_o_plan_y_valida_campos() {
+        let arr = serde_json::json!([queue_item(
+            "+57 300 111 2233",
+            "hola",
+            "2026-01-15T09:00:00.000Z"
+        )]);
+        let items = parse_send_queue(&arr).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].contact, "+573001112233");
+        assert_eq!(items[0].text, "hola");
+
+        let plan = serde_json::json!({ "queue": [queue_item("3001112233", "hey", "")] });
+        assert_eq!(parse_send_queue(&plan).unwrap()[0].text, "hey");
+
+        assert!(parse_send_queue(&serde_json::json!({})).is_err());
+        assert!(parse_send_queue(&serde_json::json!([{ "text": "x" }])).is_err());
+        assert!(parse_send_queue(&serde_json::json!([{ "contact": "300" }])).is_err());
+        assert!(parse_send_queue(&serde_json::json!([])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wait_ms_respeta_scheduled_at() {
+        let now = DateTime::parse("2026-01-15T09:00:00.000Z").unwrap();
+        assert_eq!(wait_ms("2026-01-15T09:00:30.000Z", now), 30_000);
+        assert_eq!(wait_ms("2026-01-15T08:59:00.000Z", now), 0);
+        assert_eq!(wait_ms("no es fecha", now), 0);
+        assert_eq!(wait_ms("", now), 0);
+    }
+
+    #[test]
+    fn estado_de_campana_cuenta_hoy_cooldown_y_registra() {
+        let now = DateTime::parse("2026-01-15T09:00:00.000Z").unwrap();
+        let contact = "+57 300 111 2233";
+        let mut st = State::default();
+        assert_eq!(remaining_today(&st, now, 3), 3);
+        record_send(&mut st, contact, now);
+        assert_eq!(sent_today(&st, now), 1);
+        assert_eq!(remaining_today(&st, now, 3), 2);
+        assert!(contact_in_cooldown(&st, contact, now, 30.0));
+        assert!(!contact_in_cooldown(&st, contact, now, 0.0));
+        // Un segundo envío al mismo contacto actualiza el registro, no lo duplica.
+        record_send(&mut st, contact, now.add_ms(1000));
+        assert_eq!(st.contacts.len(), 1);
+        // Pasado el cooldown ya no bloquea y deja de contar para hoy.
+        let later = now.add_ms(31 * DAY_MS);
+        assert!(!contact_in_cooldown(&st, contact, later, 30.0));
+        assert_eq!(sent_today(&st, later), 0);
+        st.opt_out.push(contact.to_string());
+        assert!(state_is_opt_out(&st, contact));
+        assert!(!state_is_opt_out(&st, "+57 300 111 9999"));
+    }
+
+    #[test]
+    fn batch_limit_acota_entre_uno_y_diez() {
+        assert_eq!(batch_limit(None, 50), MAX_BATCH);
+        assert_eq!(batch_limit(Some(3), 50), 3);
+        assert_eq!(batch_limit(Some(0), 50), 1);
+        assert_eq!(batch_limit(Some(99), 50), MAX_BATCH);
+        assert_eq!(batch_limit(Some(5), 2), 2);
     }
 
     use proptest::prelude::*;
