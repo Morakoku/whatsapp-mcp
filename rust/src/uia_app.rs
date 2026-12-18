@@ -2,7 +2,9 @@
 //! Objetivo: sustituir las llamadas a wa.ps1 por COM directo (mucho más rápido).
 //!
 //! Operaciones portadas de `wa.ps1`: abrir chat (`Open-Chat`), leer mensajes
-//! (`Get-ReadableMessages`) y enviar texto por el composer (`send`).
+//! (`Get-ReadableMessages`), enviar texto por el composer (`send`), listar y
+//! buscar chats (`chats`/`search`), estado de la ventana (`status`/`openapp`)
+//! y descargar media (`downloadmedia`).
 //! Los helpers de matching son puros y se prueban sin tocar la app real.
 
 use std::time::{Duration, Instant};
@@ -10,10 +12,10 @@ use std::time::{Duration, Instant};
 use uiautomation::core::UIAutomation;
 use uiautomation::inputs::Keyboard;
 use uiautomation::patterns::{
-    UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UISelectionItemPattern,
-    UIValuePattern,
+    UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UIScrollPattern,
+    UISelectionItemPattern, UIValuePattern,
 };
-use uiautomation::types::ControlType;
+use uiautomation::types::{ControlType, ScrollAmount};
 use uiautomation::UIElement;
 
 /// Marca de error: el mensaje pudo haberse enviado ya (no reintentar por PowerShell).
@@ -154,6 +156,19 @@ impl WaApp {
             .create_matcher()
             .from_ref(root)
             .control_type(ct)
+            .depth(depth)
+            .timeout(timeout)
+            .find_all()
+            .unwrap_or_default()
+    }
+
+    /// Todos los descendientes de la ventana (sin filtrar por tipo), como hace
+    /// wa.ps1 con TrueCondition. Cuesta más que [`Self::elements_of`]: úsalo
+    /// solo cuando de verdad se necesita recorrer todo el árbol.
+    fn all_descendants(&self, root: &UIElement, depth: u32, timeout: u64) -> Vec<UIElement> {
+        self.automation
+            .create_matcher()
+            .from_ref(root)
             .depth(depth)
             .timeout(timeout)
             .find_all()
@@ -347,9 +362,61 @@ impl WaApp {
             .ok_or_else(|| "No se encontraron mensajes en el chat.".to_string())
     }
 
+    /// Desplaza la conversación hacia arriba `pages` páginas.
+    /// Primero ScrollPattern del mayor elemento desplazable del chat y, si no
+    /// hay, PageUp con el foco en la caja de mensaje (igual que wa.ps1).
+    fn scroll_chat_up(&self, win: &UIElement, pages: usize) -> Result<&'static str, String> {
+        if pages == 0 {
+            return Ok("none");
+        }
+        let mut best: Option<(i64, UIScrollPattern)> = None;
+        for e in self.all_descendants(win, 30, 3000) {
+            let Ok(sp) = e.get_pattern::<UIScrollPattern>() else {
+                continue;
+            };
+            if !sp.is_vertically_scrollable().unwrap_or(false) {
+                continue;
+            }
+            let Ok(r) = e.get_bounding_rectangle() else {
+                continue;
+            };
+            if r.get_width() <= 0 || r.get_left() < CHAT_AREA_X {
+                continue;
+            }
+            let area = r.get_width() as i64 * r.get_height() as i64;
+            if best.as_ref().map(|(a, _)| area > *a).unwrap_or(true) {
+                best = Some((area, sp));
+            }
+        }
+        if let Some((_, sp)) = best {
+            for _ in 0..pages {
+                if sp
+                    .scroll(ScrollAmount::NoAmount, ScrollAmount::LargeDecrement)
+                    .is_err()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(450));
+            }
+            return Ok("scroll");
+        }
+        // Respaldo: PageUp con el foco en la caja de mensaje.
+        let edit = self.message_edit(win)?;
+        edit.set_focus().map_err(|e| e.to_string())?;
+        for _ in 0..pages {
+            self.send_keys("{pgup}")?;
+        }
+        Ok("pageup")
+    }
+
     /// Lee los últimos mensajes visibles del chat (Groups con hora en el panel derecho).
-    pub fn read_chat(&self, contact: &str, last: usize) -> Result<String, String> {
+    /// Con `scroll > 0` sube antes esa cantidad de páginas para leer mensajes anteriores.
+    pub fn read_chat(&self, contact: &str, last: usize, scroll: usize) -> Result<String, String> {
         self.open_chat(contact)?;
+        if scroll > 0 {
+            let win = self.window()?;
+            self.scroll_chat_up(&win, scroll)?;
+        }
         std::thread::sleep(Duration::from_millis(500));
         let win = self.window()?;
         let msgs: Vec<String> = self
@@ -570,6 +637,139 @@ impl WaApp {
                 "No se encontró la opción en el menú; abrir el chat ya lo marca como leído: {contact}"
             )
         })
+    }
+
+    /// Nombres crudos de las filas de chat visibles (DataItem).
+    fn chat_row_names(&self, win: &UIElement) -> Vec<String> {
+        self.chat_rows(win)
+            .unwrap_or_default()
+            .iter()
+            .map(name_of)
+            .collect()
+    }
+
+    /// Chats visibles paginados (`limit`/`offset`), con nombre y hora.
+    pub fn list_chats(&self, limit: usize, offset: usize) -> Result<String, String> {
+        let win = self.window()?;
+        let labels = chat_row_labels(&self.chat_row_names(&win));
+        if labels.is_empty() {
+            return Err("No se encontraron chats visibles en la lista.".to_string());
+        }
+        Ok(page_labels(&labels, limit, offset).join("\n"))
+    }
+
+    /// Busca en el buscador de chats, lista las filas filtradas y limpia el buscador.
+    pub fn search_chats(&self, query: &str) -> Result<String, String> {
+        let win = self.window()?;
+        let el = self.search_edit(&win)?;
+        el.set_focus().map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(150));
+        let mut search = UiaSearchBox { app: self, el };
+        let rows = run_search(&mut search, query, || self.chat_row_names(&win))?;
+        if rows.is_empty() {
+            return Ok("(sin resultados)".to_string());
+        }
+        Ok(rows.join("\n"))
+    }
+
+    /// Estado de la ventana sin PowerShell: ventana, proceso, pid y rectángulo.
+    pub fn status(&self) -> Result<String, String> {
+        let win = self.window()?;
+        let pid = win.get_process_id().map_err(|e| e.to_string())?;
+        let process = process_name(pid).unwrap_or_default();
+        let rect = win
+            .get_bounding_rectangle()
+            .map(|r| {
+                format!(
+                    "{},{},{},{}",
+                    r.get_left(),
+                    r.get_top(),
+                    r.get_width(),
+                    r.get_height()
+                )
+            })
+            .unwrap_or_default();
+        let v = serde_json::json!({
+            "ok": true,
+            "window": name_of(&win),
+            "process": process,
+            "pid": pid,
+            "rect": rect,
+        });
+        Ok(v.to_string())
+    }
+
+    /// Abre WhatsApp si no está abierto (Store o Win32) y confirma que hay ventana.
+    pub fn open_app(&self) -> Result<String, String> {
+        if self.window().is_ok() {
+            return Ok("WhatsApp abierto.".to_string());
+        }
+        // Misma vía que wa.ps1 para la app de la Store, sin PowerShell.
+        let _ = std::process::Command::new("explorer.exe")
+            .arg("shell:AppsFolder\\5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App")
+            .spawn();
+        if wait_until(12_000, 500, || self.window().ok()).is_some() {
+            return Ok("WhatsApp abierto.".to_string());
+        }
+        for exe in wa_exe_candidates() {
+            if !std::path::Path::new(&exe).exists() {
+                continue;
+            }
+            let _ = std::process::Command::new(&exe).spawn();
+            if wait_until(12_000, 500, || self.window().ok()).is_some() {
+                return Ok("WhatsApp abierto.".to_string());
+            }
+        }
+        Err("No se pudo abrir la app de WhatsApp.".to_string())
+    }
+
+    /// Descarga la media del último mensaje descargable del chat: botón
+    /// Download/Descargar de la burbuja o visor de la imagen (igual que wa.ps1).
+    pub fn download_media(&self, contact: &str) -> Result<String, String> {
+        self.open_chat(contact)?;
+        let win = self.window()?;
+        let groups = self.message_groups(&win);
+        if groups.is_empty() {
+            return Err("No se encontraron mensajes en el chat.".to_string());
+        }
+        for g in groups.iter().rev() {
+            let dl = self
+                .elements_of(&g.el, ControlType::Button, 8, 250)
+                .into_iter()
+                .find(|b| label_matches(&name_of(b), &["Download", "Descargar"]));
+            if let Some(btn) = dl {
+                self.activate_element(&btn)?;
+                return Ok(format!("Descargando media: {} (UIA).", g.name));
+            }
+            if !is_media_name(&g.name) {
+                continue;
+            }
+            let img = self
+                .elements_of(&g.el, ControlType::Image, 8, 250)
+                .into_iter()
+                .next();
+            let Some(img) = img else {
+                continue;
+            };
+            self.activate_element(&img)?;
+            std::thread::sleep(Duration::from_millis(900));
+            let viewer_dl = wait_until(4000, 200, || {
+                self.elements_of(&win, ControlType::Button, 25, 250)
+                    .into_iter()
+                    .find(|b| label_matches(&name_of(b), &["Download", "Descargar"]))
+            });
+            let res = match &viewer_dl {
+                Some(btn) => self.activate_element(btn).map(|_| ()),
+                None => Err("No apareció el botón de descarga del visor.".to_string()),
+            };
+            // Cierra el visor pase lo que pase.
+            let _ = self.send_keys("{esc}");
+            std::thread::sleep(Duration::from_millis(400));
+            if res.is_ok() {
+                return Ok(format!("Descargando media: {} (UIA).", g.name));
+            }
+        }
+        Err("No se encontró un adjunto descargable en los últimos mensajes.".to_string())
     }
 
     /// Abre la info del grupo y lista participantes (admin marcado con [admin]).
@@ -885,6 +1085,73 @@ pub fn name_of(el: &UIElement) -> String {
     el.get_name().unwrap_or_default()
 }
 
+/// Nombre del ejecutable de un proceso (sin extensión) a partir del PID.
+#[cfg(windows)]
+fn process_name(pid: u32) -> Option<String> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            desired_access: u32,
+            inherit: i32,
+            process_id: u32,
+        ) -> *mut core::ffi::c_void;
+        fn QueryFullProcessImageNameW(
+            process: *mut core::ffi::c_void,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(object: *mut core::ffi::c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]));
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+}
+
+#[cfg(not(windows))]
+fn process_name(_pid: u32) -> Option<String> {
+    None
+}
+
+/// Rutas típicas de WhatsApp.exe para el respaldo Win32 (mismas que wa.ps1).
+fn wa_exe_candidates() -> Vec<String> {
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let pf = std::env::var("ProgramFiles").unwrap_or_default();
+    let pfx86 = std::env::var("ProgramFiles(x86)").unwrap_or_default();
+    let mut out = vec![
+        format!("{local}\\WhatsApp\\WhatsApp.exe"),
+        format!("{local}\\Programs\\WhatsApp\\WhatsApp.exe"),
+        format!("{pf}\\WhatsApp\\WhatsApp.exe"),
+        format!("{pfx86}\\WhatsApp\\WhatsApp.exe"),
+    ];
+    let mut apps: Vec<String> = std::fs::read_dir(format!("{local}\\WhatsApp"))
+        .map(|dir| {
+            dir.flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("app-"))
+                .map(|e| e.path().join("WhatsApp.exe").to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    apps.sort();
+    apps.reverse();
+    out.extend(apps);
+    out
+}
+
 /// Normaliza un nombre para comparar: minúsculas, sin acentos ni espacios.
 pub fn normalize_name(s: &str) -> String {
     crate::util::fold(s)
@@ -969,6 +1236,135 @@ pub fn first_chat_row_name(names: &[String]) -> Option<String> {
         }
         Some(n.to_string())
     })
+}
+
+/// ¿`s` termina con `suf` sin distinguir mayúsculas? (sin asignar un lowercase largo)
+fn ends_with_ci(s: &str, suf: &str) -> bool {
+    s.len() >= suf.len()
+        && s.get(s.len() - suf.len()..)
+            .map(|tail| tail.eq_ignore_ascii_case(suf))
+            .unwrap_or(false)
+}
+
+/// Recorta del final una hora `H:MM`/`HH:MM` (con a.m./p.m. opcional) y espacios.
+pub fn strip_trailing_time(s: &str) -> String {
+    let t = s.trim_end();
+    let mut head = t;
+    for suf in ["a. m.", "p. m.", "a.m.", "p.m.", "am", "pm"] {
+        if ends_with_ci(t, suf) {
+            head = t[..t.len() - suf.len()].trim_end();
+            break;
+        }
+    }
+    strip_time_at_end(head).unwrap_or(t).to_string()
+}
+
+/// Si `s` termina en `H:MM`/`HH:MM`, devuelve lo anterior sin espacios finales.
+fn strip_time_at_end(s: &str) -> Option<&str> {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    if n < 4
+        || chars[n - 3] != ':'
+        || !chars[n - 2].is_ascii_digit()
+        || !chars[n - 1].is_ascii_digit()
+    {
+        return None;
+    }
+    let mut i = n - 3;
+    while i > 0 && chars[i - 1].is_ascii_digit() && (n - 3) - i < 2 {
+        i -= 1;
+    }
+    if i == n - 3 {
+        return None; // sin dígitos antes de los dos puntos: no es una hora
+    }
+    let byte: usize = chars[..i].iter().map(|c| c.len_utf8()).sum();
+    Some(s[..byte].trim_end())
+}
+
+/// Quita el prefijo de estado/no leídos de una fila de chat y colapsa espacios.
+pub fn chat_row_label(raw: &str) -> String {
+    let mut s = collapse_ws(raw);
+    for p in ["Ver estado ", "View status "] {
+        if let Some(rest) = strip_prefix_ci(&s, p) {
+            s = collapse_ws(rest);
+            break;
+        }
+    }
+    collapse_ws(strip_unread_prefix(&s))
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.get(..prefix.len())
+        .map(|head| head.eq_ignore_ascii_case(prefix))
+        .unwrap_or(false)
+    {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+/// Quita "N mensajes no leídos" / "N unread messages" del inicio de una fila.
+fn strip_unread_prefix(s: &str) -> &str {
+    let t = s.trim_start();
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return s;
+    }
+    let rest = t[digits.len()..].trim_start();
+    let low = rest.to_lowercase();
+    const PHRASES: &[&str] = &[
+        "mensajes no leídos",
+        "mensajes no leidos",
+        "mensaje no leído",
+        "mensaje no leido",
+        "mensajes sin leer",
+        "mensaje sin leer",
+        "mensajes nuevos",
+        "mensaje nuevo",
+        "unread messages",
+        "unread message",
+        "new messages",
+        "new message",
+    ];
+    for p in PHRASES {
+        if low.starts_with(p) {
+            return rest.get(p.len()..).unwrap_or("").trim_start();
+        }
+    }
+    s
+}
+
+/// Clave para deduplicar filas: la etiqueta sin la hora final.
+pub fn chat_row_key(label: &str) -> String {
+    strip_trailing_time(label)
+}
+
+/// Filas de chat listas para mostrar: normaliza, exige hora (criterio de fila de
+/// chat), descarta fijados/sistema y deduplica por nombre sin hora.
+pub fn chat_row_labels(names: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in names {
+        let label = chat_row_label(raw);
+        if label.is_empty() || is_pinned_row(&label) || !has_time(&label) {
+            continue;
+        }
+        if seen.insert(chat_row_key(&label)) {
+            out.push(label);
+        }
+    }
+    out
+}
+
+/// Página de etiquetas: `limit` (mínimo 1) desde `offset`.
+pub fn page_labels(labels: &[String], limit: usize, offset: usize) -> Vec<String> {
+    labels
+        .iter()
+        .skip(offset)
+        .take(limit.max(1))
+        .cloned()
+        .collect()
 }
 
 /// Variantes de búsqueda de un contacto: tal cual y sin el `@` inicial.
@@ -1253,6 +1649,101 @@ pub fn wait_until<T>(
     }
 }
 
+/// Campo de texto de búsqueda abstraído: el real usa UI Automation y las
+/// pruebas usan un doble que registra lo escrito.
+pub trait SearchBox {
+    fn set(&mut self, text: &str) -> Result<(), String>;
+}
+
+/// Buscador real: un Edit de la ventana de WhatsApp.
+struct UiaSearchBox<'a> {
+    app: &'a WaApp,
+    el: UIElement,
+}
+
+impl SearchBox for UiaSearchBox<'_> {
+    fn set(&mut self, text: &str) -> Result<(), String> {
+        self.app.set_text(&self.el, text).map(|_| ())
+    }
+}
+
+/// Consulta de búsqueda normalizada; `None` si queda vacía.
+pub fn normalize_search_query(q: &str) -> Option<String> {
+    let q = collapse_ws(q);
+    if q.is_empty() {
+        None
+    } else {
+        Some(q)
+    }
+}
+
+/// Filas de una búsqueda: primero las que coinciden con la consulta; si
+/// ninguna coincide, todas (mismo criterio que [`pick_search_hits`]).
+pub fn search_hits(rows: &[String], query: &str) -> Vec<String> {
+    let hits: Vec<String> = rows
+        .iter()
+        .filter(|r| name_matches(r, query))
+        .cloned()
+        .collect();
+    if hits.is_empty() {
+        rows.to_vec()
+    } else {
+        hits
+    }
+}
+
+/// Busca en un buscador abstraído: escribe la consulta, espera filas y SIEMPRE
+/// deja el buscador limpio (aunque la escritura o la espera fallen).
+pub fn run_search<B: SearchBox>(
+    search: &mut B,
+    query: &str,
+    mut read_rows: impl FnMut() -> Vec<String>,
+) -> Result<Vec<String>, String> {
+    let q = normalize_search_query(query)
+        .ok_or_else(|| "Falta el texto a buscar en los chats.".to_string())?;
+    let typed = search.set(&q);
+    let mut last: Vec<String> = Vec::new();
+    let settled = if typed.is_ok() {
+        wait_until(WAIT_MS, 250, || {
+            last = chat_row_labels(&read_rows());
+            if last.is_empty() {
+                None
+            } else {
+                Some(last.clone())
+            }
+        })
+    } else {
+        None
+    };
+    let _ = search.set(""); // limpieza: el buscador nunca queda con la consulta
+    typed?;
+    Ok(search_hits(&settled.unwrap_or(last), &q))
+}
+
+/// ¿El nombre de la burbuja parece media (imagen, vídeo, audio, documento…)?
+/// Equivale a la expresión regular de `downloadmedia` en wa.ps1.
+pub fn is_media_name(name: &str) -> bool {
+    let n = name.to_lowercase();
+    const WORDS: &[&str] = &[
+        "image",
+        "imagen",
+        "foto",
+        "photo",
+        "video",
+        "vídeo",
+        "audio",
+        "document",
+        "documento",
+        "sticker",
+        "gif",
+        "archivo",
+        "file",
+        "pdf",
+    ];
+    const EXTS: &[&str] = &[".jpg", ".jpeg", ".png", ".mp4", ".mp3", ".pdf"];
+    WORDS.iter().any(|w| n.contains(w)) || EXTS.iter().any(|e| n.contains(e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1433,5 +1924,168 @@ mod tests {
         );
         assert_eq!(pick_search_hits(&results, "zzz", 10).len(), 3);
         assert!(pick_search_hits(&[], "x", 3).is_empty());
+    }
+
+    struct FakeSearchBox {
+        log: Vec<String>,
+        fail_first: bool,
+    }
+
+    impl SearchBox for FakeSearchBox {
+        fn set(&mut self, text: &str) -> Result<(), String> {
+            self.log.push(text.to_string());
+            if self.fail_first && self.log.len() == 1 {
+                Err("no se pudo escribir".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn fila_de_chat_normaliza_prefijos_y_espacios() {
+        assert_eq!(
+            chat_row_label("2 mensajes no leídos Ana 4:15 PM"),
+            "Ana 4:15 PM"
+        );
+        assert_eq!(chat_row_label("Ver estado  Ana   4:15 PM"), "Ana 4:15 PM");
+        assert_eq!(
+            chat_row_label("1 unread message Beto\n10:05 a.m."),
+            "Beto 10:05 a.m."
+        );
+        assert_eq!(chat_row_label("  \n "), "");
+        assert_eq!(
+            chat_row_label("Chat fijado Pinned chat"),
+            "Chat fijado Pinned chat"
+        );
+    }
+
+    #[test]
+    fn fila_de_chat_exige_hora_y_descarta_fijados() {
+        let names = vec![
+            "Pinned chat".to_string(),
+            "Ana 4:15 PM".to_string(),
+            "Beto 10:05".to_string(),
+            "Archived".to_string(),
+            "Se fijó el chat.".to_string(),
+            "".to_string(),
+        ];
+        assert_eq!(
+            chat_row_labels(&names),
+            vec!["Ana 4:15 PM".to_string(), "Beto 10:05".to_string()]
+        );
+        assert!(chat_row_labels(&[]).is_empty());
+        assert!(chat_row_labels(&["sin hora".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn filas_de_chat_deduplican_por_nombre_sin_hora() {
+        let names = vec![
+            "Ana 4:15 PM".to_string(),
+            "Ana 4:16 PM".to_string(),
+            "Ana con otro mensaje 5:00".to_string(),
+        ];
+        assert_eq!(
+            chat_row_labels(&names),
+            vec![
+                "Ana 4:15 PM".to_string(),
+                "Ana con otro mensaje 5:00".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn pagina_respeta_limit_y_offset() {
+        let labels: Vec<String> = (1..=6).map(|i| format!("chat {i}")).collect();
+        assert_eq!(page_labels(&labels, 3, 0).join(","), "chat 1,chat 2,chat 3");
+        assert_eq!(page_labels(&labels, 3, 3).join(","), "chat 4,chat 5,chat 6");
+        assert!(page_labels(&labels, 3, 9).is_empty());
+        assert_eq!(page_labels(&labels, 0, 0).len(), 1, "limit mínimo 1");
+    }
+
+    #[test]
+    fn recorte_de_hora_final() {
+        assert_eq!(strip_trailing_time("Ana 4:15 PM"), "Ana");
+        assert_eq!(strip_trailing_time("Beto 10:05 a.m."), "Beto");
+        assert_eq!(strip_trailing_time("12:30"), "");
+        assert_eq!(strip_trailing_time("Ana"), "Ana");
+        assert_eq!(strip_trailing_time("Ana 4:5 PM"), "Ana 4:5 PM");
+        assert_eq!(chat_row_key("Ana 4:15 PM"), "Ana");
+    }
+
+    #[test]
+    fn consulta_de_busqueda_se_normaliza() {
+        assert_eq!(
+            normalize_search_query("  factura \n 42 ").as_deref(),
+            Some("factura 42")
+        );
+        assert_eq!(normalize_search_query("   "), None);
+        assert_eq!(normalize_search_query(""), None);
+    }
+
+    #[test]
+    fn busqueda_limpia_el_buscador_siempre() {
+        let rows = vec![
+            "Ana 4:15 PM".to_string(),
+            "Beto 10:05".to_string(),
+            "sin hora".to_string(),
+        ];
+        let mut search = FakeSearchBox {
+            log: Vec::new(),
+            fail_first: false,
+        };
+        let got = run_search(&mut search, "  Ana  ", || rows.clone()).unwrap();
+        assert_eq!(got, vec!["Ana 4:15 PM".to_string()]);
+        assert_eq!(search.log, vec!["Ana".to_string(), String::new()]);
+    }
+
+    #[test]
+    fn busqueda_limpia_aunque_falle_escribir() {
+        let mut search = FakeSearchBox {
+            log: Vec::new(),
+            fail_first: true,
+        };
+        let err = run_search(&mut search, "Ana", || vec!["Ana 4:15 PM".to_string()]).unwrap_err();
+        assert!(err.contains("no se pudo escribir"));
+        assert_eq!(
+            search.log,
+            vec!["Ana".to_string(), String::new()],
+            "también limpia cuando la escritura falla"
+        );
+
+        let mut vacio = FakeSearchBox {
+            log: Vec::new(),
+            fail_first: false,
+        };
+        assert!(run_search(&mut vacio, "   ", Vec::new).is_err());
+        assert!(vacio.log.is_empty(), "sin consulta no se toca el buscador");
+    }
+
+    #[test]
+    fn resultados_de_busqueda_prefieren_coincidencias() {
+        let rows = vec![
+            "Beto 4:15".to_string(),
+            "Ana 5:00".to_string(),
+            "sin hora".to_string(),
+        ];
+        assert_eq!(search_hits(&rows, "ana"), vec!["Ana 5:00".to_string()]);
+        assert_eq!(search_hits(&rows, "zzz"), rows);
+        assert!(search_hits(&[], "x").is_empty());
+    }
+
+    #[test]
+    fn nombre_de_media_detecta_tipos() {
+        assert!(is_media_name("image 4:15 PM"));
+        assert!(is_media_name("Foto recibida"));
+        assert!(is_media_name("documento factura.pdf 9:01"));
+        assert!(is_media_name("sticker"));
+        assert!(!is_media_name("Ana 4:15 PM hola"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nombre_del_proceso_del_propio_test() {
+        let name = process_name(std::process::id()).expect("proceso propio");
+        assert!(!name.is_empty());
     }
 }
