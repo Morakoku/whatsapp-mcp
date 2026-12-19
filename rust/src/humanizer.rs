@@ -40,6 +40,8 @@ pub struct CopyCheck {
 }
 
 /// Revisa un texto: muletillas de IA, guiones largos y palabras de spam.
+///
+/// — Ensures: `ok == (tells.is_empty() && spam.is_empty())`.
 pub fn check_copy(text: &str) -> CopyCheck {
     let low = text.to_lowercase();
     let mut tells: Vec<String> = AI_TELLS
@@ -55,11 +57,13 @@ pub fn check_copy(text: &str) -> CopyCheck {
     if text.contains('—') || text.contains('–') {
         tells.push("guion largo (—/–)".to_string());
     }
-    CopyCheck {
+    let out = CopyCheck {
         ok: tells.is_empty() && spam.is_empty(),
         tells,
         spam,
-    }
+    };
+    debug_assert_eq!(out.ok, out.tells.is_empty() && out.spam.is_empty());
+    out
 }
 
 /// Generador pseudoaleatorio pequeño y reproducible (LCG).
@@ -69,12 +73,15 @@ impl Lcg {
     pub fn new(seed: u64) -> Self {
         Lcg(seed.wrapping_mul(2_654_435_761).wrapping_add(1))
     }
+    /// — Ensures: valor en `[0, 1)` (numerador de 31 bits sobre 2^31).
     pub fn next_f64(&mut self) -> f64 {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        ((self.0 >> 33) as f64) / ((1u64 << 31) as f64)
+        let out = ((self.0 >> 33) as f64) / ((1u64 << 31) as f64);
+        debug_assert!((0.0..1.0).contains(&out));
+        out
     }
 }
 
@@ -186,12 +193,15 @@ fn details(tono: &str) -> &'static [&'static str] {
     }
 }
 
+/// — Ensures: devuelve un elemento de `arr` (o `""` si está vacío).
 fn pick<'a>(arr: &'a [&'a str], rng: &mut Lcg) -> &'a str {
     if arr.is_empty() {
         return "";
     }
     let i = ((rng.next_f64() * arr.len() as f64) as usize).min(arr.len() - 1);
-    arr[i]
+    let out = arr[i];
+    debug_assert!(arr.contains(&out));
+    out
 }
 
 fn fill(tpl: &str, nombre: &str, tema: &str) -> String {
@@ -199,6 +209,9 @@ fn fill(tpl: &str, nombre: &str, tema: &str) -> String {
 }
 
 /// Genera variantes de copy para WhatsApp.
+///
+/// — Ensures: como mucho `n` variantes (tras clamp a `[1, 10]`), todas distintas,
+/// con `chars <= max_chars` (tras clamp a `[60, 1000]`) y que pasan [`check_copy`].
 pub fn humanize(o: &HumanizeOptions) -> Vec<Variant> {
     let objetivo = match o.objetivo.as_str() {
         "reactivar" | "cobrar" | "avisar" | "agradecer" => o.objetivo.as_str(),
@@ -270,8 +283,12 @@ pub fn humanize(o: &HumanizeOptions) -> Vec<Variant> {
             continue;
         }
         let chars = text.chars().count();
+        debug_assert!(chars <= max_chars, "variante excede max_chars");
         variants.push(Variant { text, chars });
     }
+    debug_assert!(variants.len() <= n);
+    debug_assert!(variants.iter().all(|v| check_copy(&v.text).ok));
+    debug_assert!(variants.iter().all(|v| v.chars == v.text.chars().count()));
     variants
 }
 

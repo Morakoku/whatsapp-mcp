@@ -99,6 +99,11 @@ pub fn config_path() -> PathBuf {
     root_dir().join("wa-config.json")
 }
 
+/// Lee `wa-config.json` sobre los defaults, coercionando y acotando cada campo.
+///
+/// — Ensures: `daily_limit_per_contact >= 1`, `cooldown_hours_per_contact >= 0`,
+/// horas de silencio en `[0, 23]`, timeouts y topes de auditoría por encima de
+/// cero — sea cual sea el contenido del JSON (inválido → defaults).
 pub fn load() -> Config {
     let mut cfg = Config::default();
     let raw: Value = std::fs::read_to_string(config_path())
@@ -173,5 +178,11 @@ pub fn load() -> Config {
         .unwrap_or(false);
     let arg_no_send = std::env::args().any(|a| a == "--no-send");
     cfg.no_send = env_no_send || arg_no_send;
+    debug_assert!(cfg.daily_limit_per_contact >= 1);
+    debug_assert!(cfg.cooldown_hours_per_contact >= 0.0);
+    debug_assert!((0..=23).contains(&cfg.quiet_hours.start));
+    debug_assert!((0..=23).contains(&cfg.quiet_hours.end));
+    debug_assert!(cfg.timeouts.app_ms >= 1000 && cfg.timeouts.browse_ms >= 1000);
+    debug_assert!(cfg.audit.max_bytes >= 1024 && cfg.audit.keep_files >= 1);
     cfg
 }

@@ -53,8 +53,11 @@ pub fn state_path() -> PathBuf {
 /// Carga el estado; normaliza contenido inválido (p.ej. `{}`, `null` o formato viejo).
 /// Devuelve también un error legible si el archivo existe pero no se pudo interpretar
 /// (para bloquear envíos en vez de reiniciar los límites en silencio).
+///
+/// — Ensures (fail-closed): si hay error (`Some`), el estado devuelto está vacío
+/// y `check_policy` bloqueará envíos hasta reparar el archivo a mano.
 pub fn load() -> (State, Option<String>) {
-    match std::fs::read_to_string(state_path()) {
+    let out = match std::fs::read_to_string(state_path()) {
         Ok(txt) => match serde_json::from_str(&txt) {
             Ok(s) => (s, None),
             Err(e) => (
@@ -63,7 +66,13 @@ pub fn load() -> (State, Option<String>) {
             ),
         },
         Err(_) => (State::default(), None),
-    }
+    };
+    debug_assert!(
+        out.1.is_none()
+            || (out.0.contacts.is_empty() && out.0.idem.is_empty() && out.0.last_send_at == 0),
+        "load con error debe devolver estado vacío (fail-closed)"
+    );
+    out
 }
 
 /// Ventana mínima entre escrituras reales del estado.

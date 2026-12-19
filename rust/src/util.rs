@@ -17,11 +17,21 @@ pub fn normalize_to(input: &str) -> String {
 }
 
 /// Entero acotado con valor por defecto.
+///
+/// — Requires: `min <= max` y `min <= def <= max` (todos los llamantes las cumplen).
+/// — Ensures: el resultado está en `[min, max]`.
 pub fn clamp_int(value: Option<i64>, min: i64, max: i64, def: i64) -> i64 {
-    match value {
+    debug_assert!(min <= max, "clamp_int: min ({min}) > max ({max})");
+    debug_assert!(
+        (min..=max).contains(&def),
+        "clamp_int: def ({def}) fuera de [{min}, {max}]"
+    );
+    let out = match value {
         Some(v) => v.clamp(min, max),
         None => def,
-    }
+    };
+    debug_assert!((min..=max).contains(&out));
+    out
 }
 
 /// Código de error estable a partir del texto de un fallo.
@@ -75,6 +85,9 @@ pub fn with_code(text: &str) -> (String, &'static str) {
 }
 
 /// Valida la ruta de un archivo a enviar.
+///
+/// — Requires: `p` sin UNC/dispositivo (ver [`is_forbidden_path`], se chequea antes).
+/// — Ensures: si devuelve `Ok(n)`, `n` es el tamaño real y `n <= max_bytes`.
 pub fn valid_file_path(p: &str, max_bytes: u64) -> Result<u64, String> {
     if p.trim().is_empty() {
         return Err("Falta la ruta del archivo.".into());
@@ -94,6 +107,7 @@ pub fn valid_file_path(p: &str, max_bytes: u64) -> Result<u64, String> {
             max_bytes as f64 / 1_048_576.0
         ));
     }
+    debug_assert!(meta.len() <= max_bytes);
     Ok(meta.len())
 }
 
@@ -165,18 +179,26 @@ pub fn clean_chat_line(line: &str) -> String {
 }
 
 /// Recorta texto largo (por caracteres, no bytes).
+///
+/// — Ensures: el resultado tiene como máximo `max` caracteres, o `max + 1`
+/// si lleva la elipsis final.
 pub fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    let out = if s.chars().count() <= max {
         s.to_string()
     } else {
         let mut out: String = s.chars().take(max).collect();
         out.push('…');
         out
-    }
+    };
+    debug_assert!(out.chars().count() <= max + 1, "truncate excedió max+1");
+    out
 }
 
 /// Enmascara un contacto para la auditoría cuando `privacyMode` está activo:
 /// conserva los últimos 4 dígitos (y el prefijo no numérico) y tapa el resto.
+///
+/// — Ensures: nunca deja ver dígitos anteriores a los últimos 4; con ≥4 dígitos
+/// conserva la longitud en caracteres (cada dígito tapado se sustituye por `*`).
 pub fn mask_contact(s: &str) -> String {
     let digit_count = s.chars().filter(|c| c.is_ascii_digit()).count();
     if digit_count >= 4 {
@@ -198,6 +220,11 @@ pub fn mask_contact(s: &str) -> String {
             })
             .collect();
         out = out.chars().rev().collect();
+        debug_assert_eq!(out.chars().count(), s.chars().count());
+        debug_assert!(
+            out.chars().filter(|c| c.is_ascii_digit()).count() <= 4,
+            "mask_contact deja ver más de 4 dígitos"
+        );
         out
     } else if s.chars().count() > 4 {
         let chars: Vec<char> = s.chars().collect();
@@ -433,6 +460,21 @@ mod tests {
         fn prop_clean_chat_line_no_panica(s in any::<String>()) {
             let out = clean_chat_line(&s);
             prop_assert_eq!(out.trim_end(), out.as_str());
+        }
+
+        // Contrato de clamp_int: con min <= max y def en rango, el resultado nunca sale del rango.
+        #[test]
+        fn prop_clamp_int_queda_en_rango(
+            min in -1000i64..1000,
+            ancho in 0u64..2000,
+            def_off in 0u64..2000,
+            v in any::<i64>(),
+        ) {
+            let max = min.saturating_add(ancho as i64);
+            let def = min.saturating_add((def_off % (ancho + 1)) as i64);
+            let dentro = clamp_int(Some(v), min, max, def);
+            prop_assert!((min..=max).contains(&dentro));
+            prop_assert_eq!(clamp_int(None, min, max, def), def);
         }
 
         // La máscara de privacidad tampoco debe entrar en pánico con Unicode raro.

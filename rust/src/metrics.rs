@@ -44,13 +44,23 @@ pub struct MetricsLog {
 }
 
 /// Percentil con rango más cercano (nearest-rank) sobre datos ya ordenados.
+///
+/// — Requires: `sorted` ordenado ascendente y `p` finito (los llamantes pasan 50/95).
+/// — Ensures: el resultado es un elemento de `sorted` (0 si está vacío).
 pub fn percentile(sorted: &[u64], p: f64) -> u64 {
+    debug_assert!(p.is_finite(), "percentile con p no finito");
+    debug_assert!(
+        sorted.windows(2).all(|w| w[0] <= w[1]),
+        "percentile requiere datos ordenados"
+    );
     if sorted.is_empty() {
         return 0;
     }
     let p = p.clamp(0.0, 100.0);
     let rank = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
-    sorted[rank.clamp(1, sorted.len()) - 1]
+    let out = sorted[rank.clamp(1, sorted.len()) - 1];
+    debug_assert!(sorted.contains(&out));
+    out
 }
 
 fn save_snapshot(path: &Path, metrics: &Metrics) {

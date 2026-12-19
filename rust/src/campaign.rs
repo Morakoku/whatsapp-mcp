@@ -714,6 +714,9 @@ pub const MAX_BATCH: usize = 10;
 
 /// Lee y valida la cola de envío: el array `queue` de `wa_campaign_plan`
 /// (también acepta el plan completo `{queue:[...]}`).
+///
+/// — Ensures: si devuelve `Ok`, todo mensaje trae `contact` normalizado no vacío
+/// y `text` no vacío tras trim; en caso contrario devuelve `Err` con el índice.
 pub fn parse_send_queue(value: &serde_json::Value) -> Result<Vec<QueuedMessage>, String> {
     let arr = value
         .get("queue")
@@ -736,6 +739,9 @@ pub fn parse_send_queue(value: &serde_json::Value) -> Result<Vec<QueuedMessage>,
         }
         out.push(msg);
     }
+    debug_assert!(out
+        .iter()
+        .all(|m| !m.contact.is_empty() && !m.text.trim().is_empty()));
     Ok(out)
 }
 
@@ -747,9 +753,11 @@ pub fn wait_ms(scheduled_at: &str, now: DateTime) -> i64 {
 }
 
 /// Cuántos mensajes de campaña ya salieron hoy según el estado.
+///
+/// — Ensures: `0 <= resultado <= state.contacts.len()`.
 pub fn sent_today(state: &State, now: DateTime) -> i64 {
     let today = now.local_day_key();
-    state
+    let n = state
         .contacts
         .values()
         .filter(|r| {
@@ -759,15 +767,25 @@ pub fn sent_today(state: &State, now: DateTime) -> i64 {
                 .map(|d| d.local_day_key() == today)
                 .unwrap_or(false)
         })
-        .count() as i64
+        .count() as i64;
+    debug_assert!(n >= 0 && (n as usize) <= state.contacts.len());
+    n
 }
 
 /// Cupo restante hoy para `max_per_day` (nunca negativo).
+///
+/// — Ensures: `0 <= resultado <= max(max_per_day, 0)`.
 pub fn remaining_today(state: &State, now: DateTime, max_per_day: i64) -> i64 {
-    (max_per_day.max(0) - sent_today(state, now)).max(0)
+    let out = (max_per_day.max(0) - sent_today(state, now)).max(0);
+    debug_assert!(out >= 0 && out <= max_per_day.max(0));
+    out
 }
 
 /// ¿El contacto está en cooldown de campaña (`cooldown_days` desde el último envío)?
+///
+/// — Requires: nada sobre `cooldown_days` (no finito o negativo = default 30 / 0).
+/// — Ensures: sin registro previo con fecha válida devuelve `false`; nunca entra
+/// en pánico con valores extremos.
 pub fn contact_in_cooldown(
     state: &State,
     contact: &str,
@@ -779,6 +797,7 @@ pub fn contact_in_cooldown(
     } else {
         30.0
     };
+    debug_assert!(days.is_finite() && days >= 0.0);
     let Some(last) = find_state_contact(state, contact)
         .and_then(|r| r.last_at.as_ref())
         .and_then(Timestamp::to_datetime)
@@ -794,7 +813,15 @@ pub fn state_is_opt_out(state: &State, contact: &str) -> bool {
 }
 
 /// Registra un envío en el estado de campaña (actualiza el contacto y lastCampaignAt).
+///
+/// — Requires: `normalize_to(contact)` no vacío (quien llama ya lo validó).
+/// — Ensures: el contacto queda localizable en `state.contacts` con `last_at` =
+/// `at`, y `last_campaign_at == at` (misma marca ISO).
 pub fn record_send(state: &mut State, contact: &str, at: DateTime) {
+    debug_assert!(
+        !normalize_to(contact).is_empty(),
+        "record_send con contacto vacío"
+    );
     let iso = at.to_iso_utc();
     let key = state
         .contacts
@@ -808,13 +835,23 @@ pub fn record_send(state: &mut State, contact: &str, at: DateTime) {
             last_at: Some(Timestamp::Text(iso.clone())),
         },
     );
-    state.last_campaign_at = Some(Timestamp::Text(iso));
+    state.last_campaign_at = Some(Timestamp::Text(iso.clone()));
+    debug_assert_eq!(state.last_campaign_at, Some(Timestamp::Text(iso)));
+    debug_assert!(
+        find_state_contact(state, contact).is_some(),
+        "record_send no dejó localizable al contacto"
+    );
 }
 
 /// Tamaño efectivo del lote: lo pedido acotado a [1, MAX_BATCH] y al total.
+///
+/// — Ensures: `resultado <= MAX_BATCH` y `resultado <= total`
+/// (0 solo si `total == 0`).
 pub fn batch_limit(requested: Option<i64>, total: usize) -> usize {
     let n = clamp_int(requested, 1, MAX_BATCH as i64, MAX_BATCH as i64) as usize;
-    n.min(total)
+    let out = n.min(total);
+    debug_assert!(out <= MAX_BATCH && out <= total);
+    out
 }
 
 // --- Utilidades del planificador ---
@@ -864,7 +901,13 @@ fn is_allowed(date: DateTime, window_start: i32, quiet: &QuietWindow) -> bool {
 }
 
 /// Primer instante permitido >= date (minuto a minuto; como máximo 3 días).
+///
+/// — Requires: `0 <= window_start < 1440` y `quiet.start/end` en minutos del día
+/// (los garantiza `to_minutes` en el llamante).
+/// — Ensures: el resultado no es anterior a `date`.
 fn next_allowed(date: DateTime, window_start: i32, quiet: &QuietWindow) -> DateTime {
+    debug_assert!((0..24 * 60).contains(&window_start));
+    debug_assert!((0..24 * 60).contains(&quiet.start) && (0..24 * 60).contains(&quiet.end));
     if is_allowed(date, window_start, quiet) {
         return date;
     }
@@ -877,6 +920,10 @@ fn next_allowed(date: DateTime, window_start: i32, quiet: &QuietWindow) -> DateT
         current = DateTime::from_millis(minute * 60_000);
         i += 1;
     }
+    debug_assert!(
+        current.ms >= date.ms,
+        "next_allowed retrocedió en el tiempo"
+    );
     current
 }
 
@@ -930,16 +977,19 @@ enum Random<'a> {
 }
 
 impl Random<'_> {
+    /// — Ensures: valor en `[0, 0.999999]` siempre (fuente no finita → 0.5).
     fn next(&mut self) -> f64 {
         let raw = match self {
             Random::Custom(f) => f(),
             Random::Lcg(lcg) => lcg.next_f64(),
         };
-        if raw.is_finite() {
+        let out = if raw.is_finite() {
             raw.clamp(0.0, 0.999_999)
         } else {
             0.5
-        }
+        };
+        debug_assert!((0.0..=0.999_999).contains(&out));
+        out
     }
 }
 
@@ -950,6 +1000,11 @@ impl Random<'_> {
 /// Reglas: solo clientes con historial entrante, opt-out, cooldown por contacto,
 /// límite diario (incluye envíos de hoy del estado), ventana horaria y horas de
 /// silencio, copy personalizado y pausas crecientes entre envíos.
+///
+/// — Ensures: cada cliente de entrada aparece exactamente una vez (en `queue` o
+/// en `rejected`); `queue.len() <= remaining_today` (cupo diario neto);
+/// ningún contacto se repite en la cola; todo mensaje encolado trae contacto y
+/// texto no vacíos.
 pub fn plan_campaign(input: &PlanInput) -> Plan {
     let options = &input.options;
     let now = input.now.unwrap_or_else(DateTime::now);
@@ -1112,12 +1167,27 @@ pub fn plan_campaign(input: &PlanInput) -> Plan {
         *por_motivo.entry(r.reason.clone()).or_insert(0) += 1;
     }
 
+    debug_assert!(
+        (queue.len() as i64) <= remaining_today,
+        "plan_campaign excedió el cupo diario"
+    );
+    debug_assert!(queue
+        .iter()
+        .all(|m| !m.contact.is_empty() && !m.text.trim().is_empty()));
+    debug_assert!(
+        queue.iter().enumerate().all(|(i, m)| queue[..i]
+            .iter()
+            .all(|prev| !same_contact(&prev.contact, &m.contact))),
+        "plan_campaign encoló un contacto duplicado"
+    );
+
     let stats = Stats {
         total: input.clients.len(),
         elegibles: queue.len(),
         rechazados: rejected.len(),
         por_motivo,
     };
+    debug_assert_eq!(stats.elegibles + stats.rechazados, stats.total);
     Plan {
         queue,
         rejected,
@@ -1596,6 +1666,25 @@ mod tests {
         assert!(parse_send_queue(&serde_json::json!([{ "text": "x" }])).is_err());
         assert!(parse_send_queue(&serde_json::json!([{ "contact": "300" }])).is_err());
         assert!(parse_send_queue(&serde_json::json!([])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn contratos_de_cupo_y_lote() {
+        // remaining_today nunca sale de [0, max(0, max_per_day)], ni con cupo negativo.
+        let now = now_dt();
+        let st = State::default();
+        assert_eq!(remaining_today(&st, now, -5), 0);
+        assert_eq!(remaining_today(&st, now, 0), 0);
+        // batch_limit está acotado a MAX_BATCH y al total disponible.
+        assert_eq!(batch_limit(None, 0), 0);
+        assert_eq!(batch_limit(Some(999), 3), 3);
+        assert_eq!(batch_limit(Some(0), 50), 1);
+        assert_eq!(batch_limit(Some(7), 50), 7);
+        // record_send deja el contacto localizable con la marca dada.
+        let mut st = State::default();
+        record_send(&mut st, "+57 300 111 2233", now);
+        assert!(find_state_contact(&st, "573001112233").is_some());
+        assert_eq!(st.last_campaign_at, Some(Timestamp::Text(now.to_iso_utc())));
     }
 
     #[test]

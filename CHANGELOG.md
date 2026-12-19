@@ -1,5 +1,10 @@
 # Changelog
 
+## [Sin publicar]
+
+### Añadido
+- Contratos explícitos estilo Rattle en el núcleo puro del motor Rust: cada función crítica (límites/cooldown/cupo diario en `campaign.rs`, allowlist/idempotencia/cursores en `dispatch.rs`, `clamp_int`/`mask_contact`/`truncate` en `util.rs`, percentiles, copy y estado fail-closed) documenta `Requires`/`Ensures` y los hace cumplir con `debug_assert!` bajo `cargo test`. Sin adoptar Rattle como motor: sigue siendo Rust.
+
 ## [0.1.1] - 2026-12-17
 
 ### Añadido

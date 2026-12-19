@@ -60,7 +60,9 @@ pub struct Semaphore {
 }
 
 impl Semaphore {
+    /// — Requires: `n >= 1` (con 0, `acquire` bloquearía para siempre).
     pub fn new(n: usize) -> Self {
+        debug_assert!(n >= 1, "Semaphore::new(0) bloquearía acquire para siempre");
         Semaphore {
             inner: Mutex::new(n),
             cv: std::sync::Condvar::new(),
@@ -71,7 +73,9 @@ impl Semaphore {
         while *n == 0 {
             n = self.cv.wait(n).unwrap_or_else(|e| e.into_inner());
         }
+        let _before = *n;
         *n -= 1;
+        debug_assert_eq!(*n, _before - 1);
         SemGuard(self)
     }
 }
@@ -191,18 +195,31 @@ impl ToolOut {
     }
 }
 
+/// Clave comparable de contacto: solo dígitos si hay ≥6; si no, texto en minúsculas.
+///
+/// — Ensures: dos escrituras del mismo número (con +, espacios o formato) dan la
+/// misma clave; con ≥6 dígitos la clave es solo dígitos.
 fn contact_key(to: &str) -> String {
     let n = util::normalize_to(to);
     let digits: String = n.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() >= 6 {
+    let out = if digits.len() >= 6 {
         digits
     } else {
         n.to_lowercase()
-    }
+    };
+    debug_assert!(
+        out.chars().filter(|c| c.is_ascii_digit()).count() < 6
+            || out.chars().all(|c| c.is_ascii_digit()),
+        "contact_key con ≥6 dígitos debe ser numérica pura"
+    );
+    out
 }
 
 // --- Reglas de envío ---
 
+/// — Requires: `key` es una [`contact_key`] (el llamante la deriva así).
+/// — Ensures: lista vacía o entrada `*` → `true`; sufijo `*` → prefijo;
+/// en otro caso igualdad exacta de clave.
 fn allowlist_match(allowlist: &[String], key: &str) -> bool {
     if allowlist.is_empty() {
         return true;
@@ -219,7 +236,16 @@ fn allowlist_match(allowlist: &[String], key: &str) -> bool {
     })
 }
 
+/// Puerta de envío real (nunca para dryRun): estado legible, sin opt-out,
+/// allowlist, cooldown, límite diario y horario de silencio.
+///
+/// — Requires: `to` no vacío y sin `-` inicial (lo valida `dispatch` antes:
+/// sin eso, un `-Option` se colaría como argumento de PowerShell).
+/// — Ensures: `Ok(())` solo si ninguna regla bloquea; en caso contrario `Err`
+/// con el motivo legible.
 fn check_policy(ctx: &Ctx, to: &str) -> Result<(), String> {
+    debug_assert!(!to.trim().is_empty(), "check_policy sin destinatario");
+    debug_assert!(!to.starts_with('-'), "check_policy con destino tipo opción");
     if let Some(e) = &ctx.state_error {
         return Err(format!("Estado de límites ilegible ({e}). Repara o borra audit/wa-state.json conscientemente antes de enviar."));
     }
@@ -276,17 +302,22 @@ fn check_policy(ctx: &Ctx, to: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// — Requires: solo tras un envío real ya ejecutado (lo llama `dispatch`).
+/// — Ensures: el contacto queda con `count >= 1` para hoy y `last_at` reciente,
+/// que es justo lo que `check_policy` usa para cooldown/límite diario.
 fn register_send(ctx: &Ctx, to: &str) {
     let key = contact_key(to);
     let today = DateTime::now().local_day_key();
     if let Ok(mut st) = ctx.state.lock() {
         let rec = st.contacts.entry(key).or_default();
         if rec.day != today {
-            rec.day = today;
+            rec.day = today.clone();
             rec.count = 0;
         }
         rec.last_at = state::now_ms();
         rec.count += 1;
+        debug_assert!(rec.count >= 1 && rec.last_at > 0);
+        debug_assert_eq!(rec.day, today);
         state::save_to(&ctx.data_dir, &st);
     }
 }
@@ -310,6 +341,8 @@ const IDEM_OK_MS: u64 = 24 * 3600 * 1000;
 const IDEM_ERR_MS: u64 = 10 * 60 * 1000;
 const IDEM_PENDING_MS: u64 = 5 * 60 * 1000;
 
+/// — Ensures: clave vacía → `None`; si devuelve `Some`, la entrada está dentro
+/// de su TTL (pendiente 5 min, error 10 min, éxito 24 h) y no debe reenviarse.
 fn idem_lookup(ctx: &Ctx, key: &str) -> Option<IdemEntry> {
     if key.is_empty() {
         return None;
@@ -324,12 +357,17 @@ fn idem_lookup(ctx: &Ctx, key: &str) -> Option<IdemEntry> {
         IDEM_OK_MS
     };
     if state::now_ms().saturating_sub(e.ts) < ttl {
+        debug_assert!(state::now_ms().saturating_sub(e.ts) < ttl);
         Some(e)
     } else {
         None
     }
 }
 
+/// Marca la clave como en curso ANTES de ejecutar el envío (anti-duplicado si
+/// el proceso muere a mitad): un reintento concurrente ve `pending` y aborta.
+///
+/// — Ensures: con clave no vacía, `idem[key].pending == true` recién guardado.
 fn idem_reserve(ctx: &Ctx, key: &str) {
     if key.is_empty() {
         return;
@@ -344,10 +382,13 @@ fn idem_reserve(ctx: &Ctx, key: &str) {
                 pending: true,
             },
         );
+        debug_assert!(st.idem.get(key).map(|e| e.pending).unwrap_or(false));
         state::save_to(&ctx.data_dir, &st);
     }
 }
 
+/// — Ensures: guarda el resultado (texto truncado a 2000) ya no-pendiente y poda
+/// expiradas; el total de claves nunca supera 500 tras la poda.
 fn idem_store(ctx: &Ctx, key: &str, out: &ToolOut) {
     if key.is_empty() {
         return;
@@ -390,6 +431,8 @@ fn idem_store(ctx: &Ctx, key: &str, out: &ToolOut) {
                 st.idem.remove(&k);
             }
         }
+        debug_assert!(st.idem.len() <= 500, "idem_store no podó al tope de 500");
+        debug_assert!(st.idem.get(key).map(|e| !e.pending).unwrap_or(false));
         state::save_to(&ctx.data_dir, &st);
     }
 }
@@ -691,16 +734,22 @@ await page.keyboard.insertText({0});
 // --- Paginación por cursor (#39) ---
 
 /// Cursor opaco: el offset codificado (no se promete estabilidad del formato).
+///
+/// — Requires: `offset >= 0`.
+/// — Ensures: `decode_cursor(encode_cursor(n)) == Some(n)` para `n >= 0`.
 fn encode_cursor(offset: i64) -> String {
+    debug_assert!(offset >= 0, "encode_cursor con offset negativo");
     format!("off-{}", offset)
 }
 
 fn decode_cursor(cursor: &str) -> Option<i64> {
-    cursor
+    let out = cursor
         .strip_prefix("off-")?
         .parse::<i64>()
         .ok()
-        .filter(|n| *n >= 0)
+        .filter(|n| *n >= 0);
+    debug_assert!(out.map(|n| n >= 0).unwrap_or(true));
+    out
 }
 
 // --- Formato de respuesta (#40) ---
@@ -2164,6 +2213,30 @@ mod tests {
         assert!(bad.is_error);
         assert!(bad.text.contains("Cursor inválido"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn contratos_cursor_allowlist_y_clave() {
+        // El cursor viaja ida y vuelta; lo negativo y la basura no decodifican.
+        for n in [0i64, 1, 40, 9999] {
+            assert_eq!(decode_cursor(&encode_cursor(n)), Some(n));
+        }
+        assert_eq!(decode_cursor("off--1"), None);
+        assert_eq!(decode_cursor("basura"), None);
+        assert_eq!(decode_cursor(""), None);
+        // Allowlist: vacía = abierto; `*` = abierto; sufijo `*` = prefijo; resto exacto.
+        assert!(allowlist_match(&[], "3001112233"));
+        assert!(allowlist_match(&["*".to_string()], "cualquiera"));
+        assert!(allowlist_match(&["57*".to_string()], "573001112233"));
+        assert!(!allowlist_match(&["57*".to_string()], "13001112233"));
+        assert!(allowlist_match(
+            &["+57 300 111 2233".to_string()],
+            "573001112233"
+        ));
+        assert!(!allowlist_match(&["3001112233".to_string()], "3001119999"));
+        // contact_key: mismo número, distinta escritura → misma clave.
+        assert_eq!(contact_key("+57 300 111 2233"), contact_key("573001112233"));
+        assert_eq!(contact_key("@Juan"), contact_key("@juan"));
     }
 
     #[test]
