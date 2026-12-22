@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const readline = require('node:readline');
 const {
-  normalizeTo, sameRecipient, clampInt, withCode, validFilePath, truncate, allowlistMatch,
+  normalizeTo, sameRecipient, sameOptOut, loadOptOut, addOptOut, clampInt, withCode, validFilePath, truncate, allowlistMatch,
   mimeTypeFor, parseBrowseTabs, pickWaTab, privateAuditEntry, noSendBlocked,
   toCsv, timeStamp, safeJson, formatMessagesText, formatChatsText, formatSearchText, labelPattern
 } = require('./lib');
@@ -24,6 +24,7 @@ if (process.argv.includes('--no-send')) process.env.WA_NO_SEND = '1';
 const WA_PS1 = path.join(__dirname, 'wa.ps1');
 const AUDIT_DIR = path.join(__dirname, 'audit');
 const STATE_FILE = path.join(AUDIT_DIR, 'wa-state.json');
+const OPTOUT_FILE = path.join(AUDIT_DIR, 'wa-optout.json');
 const CONFIG_FILE = path.join(__dirname, 'wa-config.json');
 const MEDIA_DIR = path.join(__dirname, 'media');
 const SERVER = { name: 'whatsapp-mcp', version: '0.1.1' };
@@ -331,6 +332,14 @@ function checkContactPolicy(to) {
   if (CONFIG_ERROR) {
     return { ok: false, error: `No se envía nada: wa-config.json ilegible: ${CONFIG_ERROR}. Sin leerlo no se sabe a quién está permitido escribir. Repáralo y reinicia el servidor MCP.` };
   }
+  // Se lee en cada envío: el motor Rust u otro agente pueden haber añadido a alguien.
+  try {
+    if (loadOptOut(OPTOUT_FILE).some(x => sameOptOut(x, to))) {
+      return { ok: false, error: `No se envía nada: ${contact} pidió no recibir mensajes (opt-out).` };
+    }
+  } catch (e) {
+    return { ok: false, error: `No se envía nada: ${e.message}. Repáralo para no escribir a quien pidió no recibir mensajes.` };
+  }
   if (STATE_ERROR) {
     return { ok: false, error: `Estado de límites ilegible (${STATE_ERROR}). Repara o borra audit/wa-state.json conscientemente antes de enviar.` };
   }
@@ -425,6 +434,7 @@ const INSTRUCTIONS =
   'Dos canales: (1) app de escritorio: wa_open_app, wa_list_chats, wa_search_chats, wa_open_chat, wa_read_chat, wa_send_text, wa_send_file (toma el foco unos segundos); ' +
   '(2) navegador en segundo plano: waweb_open, waweb_status, waweb_list_chats, waweb_read_chat, waweb_search_messages, waweb_send_text, waweb_send_file, waweb_reply, waweb_mark_read, waweb_download_media, waweb_export_contacts (no roba el foco si Edge está conectado). ' +
   'También wa_status, wa_help y wa_campaign_plan (planifica campañas SOLO para clientes que ya escribieron, con cooldown y copy personalizado; no envía nada). ' +
+  'Si alguien pide no recibir más mensajes, usa wa_optout_add: no se le volverá a escribir (wa_optout_list muestra la lista). ' +
   'Tutorial: prepara el canal (wa_open_app o waweb_open) → oriéntate (wa_list_chats / waweb_list_chats) → lee (wa_read_chat) → ' +
   'envía con dryRun:true para revisar y luego confirm:true para enviar de verdad. ' +
   'Cada envío real queda en audit/, hay cooldown por contacto y límite diario (wa-config.json). ' +
@@ -689,6 +699,27 @@ const TOOLS = [
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false }
   },
   {
+    name: 'wa_optout_add',
+    title: 'Añadir a «no contactar»',
+    description: 'Marca un contacto como opt-out: no se le enviarán mensajes (se respeta en envíos y campañas).',
+    inputSchema: {
+      type: 'object',
+      properties: { contact: { type: 'string', description: 'Contacto o número que pidió no recibir mensajes' } },
+      required: ['contact'],
+      additionalProperties: false
+    },
+    outputSchema: OUTPUT_SCHEMA,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
+    name: 'wa_optout_list',
+    title: 'Listar «no contactar»',
+    description: 'Lista los contactos que pidieron no recibir mensajes.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    outputSchema: OUTPUT_SCHEMA,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  },
+  {
     name: 'wa_campaign_plan',
     title: 'Planificar campaña de reactivación',
     description: 'Planifica una campaña SOLO para clientes que ya escribieron antes (los números sin historial entrante se rechazan: sería spam). Aplica opt-out, cooldown, límite diario y horario; personaliza el copy ({nombre}, {tema}, {dias}) y devuelve la cola con horarios y pausas humanas. NO envía nada.',
@@ -846,9 +877,23 @@ async function dispatch(name, a = {}, reqId) {
       for (const k of ['template', 'variants', 'cooldownDays', 'maxPerDay', 'minGapSeconds', 'maxGapSeconds', 'quietHours', 'dailyWindowStart']) {
         if (a[k] !== undefined) options[k] = a[k];
       }
-      const plan = planCampaign({ clients: a.clients, options, state, now: new Date(), random: Math.random });
+      let optOut;
+      try { optOut = loadOptOut(OPTOUT_FILE); } catch (e) { return invalid(e.message); }
+      const listed = (c) => c && optOut.some(x => [c.contact, c.name].some(v => v && sameOptOut(x, String(v))));
+      const clients = a.clients.map(c => (listed(c) ? { ...c, optedOut: true } : c));
+      const plan = planCampaign({ clients, options, state, now: new Date(), random: Math.random });
       return { isError: false, text: JSON.stringify(plan, null, 1) };
     }
+    case 'wa_optout_add': {
+      const e = requireStr(a, 'contact', 'Ejemplo: {"contact": "3000000000"}.');
+      if (e) return e;
+      try { return { isError: false, text: JSON.stringify(addOptOut(OPTOUT_FILE, a.contact), null, 1) }; } catch (err) { return invalid(err.message); }
+    }
+    case 'wa_optout_list':
+      try {
+        const contacts = loadOptOut(OPTOUT_FILE);
+        return { isError: false, text: JSON.stringify({ total: contacts.length, contacts }, null, 1) };
+      } catch (err) { return invalid(err.message); }
     case 'wa_open_chat': args = ['open', '-To', a.to]; break;
     case 'wa_read_chat': args = ['read', '-To', a.to, '-Last', String(clampInt(a.last, { min: 1, max: 50, def: 12 }))]; break;
     case 'wa_send_text':

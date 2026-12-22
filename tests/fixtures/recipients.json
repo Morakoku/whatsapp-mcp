@@ -1,5 +1,5 @@
 {
-  "_doc": "Casos compartidos por Rust, JS y wa.ps1. sameRecipient: [nombre, destino, ¿es el mismo?]. chatRow: [fila de la lista, destino, ¿es ese chat?].",
+  "_doc": "Casos compartidos por Rust, JS y wa.ps1. sameRecipient: [nombre, destino, ¿es el mismo?]. chatRow: [fila de la lista, destino, ¿es ese chat?]. optOut: [apuntado en la lista, destino, ¿se bloquea?].",
   "sameRecipient": [
     ["Ana", "ana", true],
     ["Ana", "@Ana", true],
@@ -35,5 +35,19 @@
     ["Beto 4:15 PM Ana", "Ana", false],
     ["Beto 4:15 PM llama al 3001112233", "3001112233", false],
     ["Beto Ayer", "Ana", false]
+  ],
+  "optOut": [
+    ["+57 300 111 2233", "3001112233", true],
+    ["3001112233", "573001112233", true],
+    ["Ana 3001112233", "3001112233", true],
+    ["María José", "maria jose", true],
+    ["MariaJose", "María José", true],
+    ["@ana", "Ana", true],
+    ["Иван", "иван", true],
+    ["🔥", "🔥", true],
+    ["Иван", "Олег", false],
+    ["Ana", "Mariana", false],
+    ["3001112233", "3009999999", false],
+    ["Ana", "", false]
   ]
 }

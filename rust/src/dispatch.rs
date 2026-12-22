@@ -1243,7 +1243,7 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                     "Falta \"clients\": envía al menos [{name, contact, lastInboundAt}].",
                 );
             }
-            let clients: Vec<Client> = match serde_json::from_value(clients_val) {
+            let mut clients: Vec<Client> = match serde_json::from_value(clients_val) {
                 Ok(c) => c,
                 Err(e) => return ToolOut::err(format!("Clients inválidos: {e}")),
             };
@@ -1280,15 +1280,17 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                     opts.quiet_hours.end = HourValue::Number(v);
                 }
             }
-            let mut st = campaign::load_state(&ctx.data_dir.join("campaign-state.json"));
+            let st = campaign::load_state(&ctx.data_dir.join("campaign-state.json"));
             let optout = match assistant::load_optout(&ctx.data_dir.join("wa-optout.json")) {
                 Ok(list) => list,
                 Err(e) => return ToolOut::err(e),
             };
-            for c in optout {
-                if !st.opt_out.iter().any(|x| assistant::same_contact(x, &c)) {
-                    st.opt_out.push(c);
-                }
+            for c in &mut clients {
+                let listed = [&c.contact, &c.name]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| optout.iter().any(|x| assistant::same_contact(x, v)));
+                c.opted_out |= listed;
             }
             let plan = campaign::plan_campaign(&PlanInput {
                 clients,

@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
-const { sameRecipient } = require('../lib');
+const { sameRecipient, sameOptOut } = require('../lib');
 
 const ROOT = path.join(__dirname, '..');
 const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8').replace(/\r\n/g, '\n');
@@ -116,5 +116,48 @@ test('una configuración dañada bloquea los envíos reales', () => {
     // Legible (aunque lleve BOM): se aplica la lista blanca.
     fs.writeFileSync(path.join(dir, 'wa-config.json'), '\uFEFF{"allowlist":["Beto"]}');
     assert.match(send().content[0].text, /lista blanca/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('sameOptOut cumple los casos compartidos con Rust', () => {
+  for (const [listed, to, expected] of JSON.parse(read('tests/fixtures/recipients.json')).optOut) {
+    assert.equal(sameOptOut(listed, to), expected, `${listed} / ${to}`);
+  }
+});
+
+test('quien pidió no recibir mensajes no recibe ninguno', () => {
+  const dir = serverCopy();
+  const file = path.join(dir, 'audit', 'wa-optout.json');
+  const text = (r) => r.content[0].text;
+  const to = '3001112233';
+  try {
+    fs.writeFileSync(path.join(dir, 'doc.txt'), 'x');
+    const [add, dup, list] = call(dir, [['wa_optout_add', { contact: '+57 300 111 2233' }], ['wa_optout_add', { contact: to }], ['wa_optout_list', {}]]);
+    assert.equal(JSON.parse(text(add)).added, true);
+    assert.equal(JSON.parse(text(dup)).added, false);
+    assert.deepEqual(JSON.parse(text(list)).contacts, ['+573001112233']);
+
+    // Todas las herramientas de envío.
+    const doc = path.join(dir, 'doc.txt');
+    const sends = [['wa_send_text', { text: 'hola' }], ['wa_send_file', { path: doc }], ['waweb_send_text', { text: 'hola' }], ['waweb_send_file', { path: doc }], ['waweb_reply', { text: 'hola' }]];
+    for (const r of call(dir, sends.map(([n, a]) => [n, { to, confirm: true, ...a }]))) {
+      assert.equal(r.isError, true);
+      assert.match(text(r), /pidió no recibir mensajes/);
+    }
+
+    // Las campañas lo excluyen, por número o por nombre.
+    call(dir, [['wa_optout_add', { contact: 'María José' }]]);
+    const lastInboundAt = new Date(Date.now() - 40 * 86400000).toISOString();
+    const clients = [{ name: 'Ana', contact: to, lastInboundAt }, { name: 'Maria Jose', contact: '3005556677', lastInboundAt }, { name: 'Beto', contact: '3009998877', lastInboundAt }];
+    const plan = JSON.parse(text(call(dir, [['wa_campaign_plan', { clients }]])[0]));
+    assert.deepEqual(plan.rejected.map(r => r.reason), ['opt-out', 'opt-out']);
+
+    // Lista dañada: no se envía, no se planifica y no se sobrescribe.
+    for (const bad of ['["300', '{}', 'null', '[3001112233]', '']) {
+      fs.writeFileSync(file, bad);
+      const res = call(dir, [['waweb_send_text', { to: 'Ana', text: 'hola', confirm: true }], ['wa_campaign_plan', { clients }], ['wa_optout_add', { contact: 'Ana' }], ['wa_optout_list', {}]]);
+      for (const r of res) { assert.equal(r.isError, true, bad); assert.match(text(r), /wa-optout\.json ilegible/, bad); }
+      assert.equal(fs.readFileSync(file, 'utf8'), bad);
+    }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

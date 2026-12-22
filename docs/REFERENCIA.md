@@ -44,6 +44,8 @@ Expone WhatsApp como herramientas MCP para que cualquier agente pueda leer chats
 | `wa_read_chat` | `to`, `last` (1-50) | Solo lectura |
 | `wa_send_text` | `to`, `text`, `dryRun`, `confirm`, `idempotencyKey` | Destructiva (envía) |
 | `wa_send_file` | `to`, `path`, `caption`, `dryRun`, `confirm`, `idempotencyKey` | Destructiva (envía) |
+| `wa_optout_add` | `contact` | Apunta a quien pidió no recibir mensajes |
+| `wa_optout_list` | — | Solo lectura |
 | `wa_campaign_plan` | `clients[]`, `template`, `variants`, `cooldownDays`, `maxPerDay`, `minGapSeconds`, `maxGapSeconds`, `quietHours` | Planifica campañas (no envía) |
 
 **Modo navegador (`waweb_*`, segundo plano):**
@@ -55,7 +57,7 @@ Expone WhatsApp como herramientas MCP para que cualquier agente pueda leer chats
 | `waweb_read_chat` | `to`, `last` (1-50) | Solo lectura |
 | `waweb_send_text` | `to`, `text`, `dryRun`, `confirm`, `idempotencyKey` | Destructiva (envía) |
 
-**Catálogo completo (motor Rust, 43 herramientas):** además incluye `wa_metrics`, `wa_reply`, `wa_forward`, `wa_delete_message`, `wa_search_in_chat`, `wa_download_media`, `wa_mark_read`, `wa_group_info`, `wa_copy_generate`, `wa_export_chat`, `wa_contact_lookup`, `wa_optout_add/list`, `wa_templates_save/list`, `wa_config_get/set`, `wa_audit_tail`, `wa_idem_clear`, `wa_health`, `wa_unread_summary`, `wa_campaign_apply` y las `waweb_*` (`status`, `search_messages`, `send_file`, `reply`, `mark_read`, `download_media`, `export_contacts`). Lista viva con `wa_help`.
+**Catálogo completo (motor Rust, 43 herramientas):** además incluye `wa_metrics`, `wa_reply`, `wa_forward`, `wa_delete_message`, `wa_search_in_chat`, `wa_download_media`, `wa_mark_read`, `wa_group_info`, `wa_copy_generate`, `wa_export_chat`, `wa_contact_lookup`, `wa_templates_save/list`, `wa_config_get/set`, `wa_audit_tail`, `wa_idem_clear`, `wa_health`, `wa_unread_summary`, `wa_campaign_apply` y las `waweb_*` (`status`, `search_messages`, `send_file`, `reply`, `mark_read`, `download_media`, `export_contacts`). Lista viva con `wa_help`.
 
 **Seguridad de envío:** un envío real exige `confirm: true` (o `dryRun: true` para revisar sin enviar). Además hay cooldown por contacto, límite diario, espera mínima entre envíos, lista blanca opcional y bitácora en `audit/`.
 

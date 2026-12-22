@@ -175,6 +175,10 @@ pub fn contact_identity(s: &str) -> String {
 /// ¿Dos contactos son el mismo? Igualdad de identidad o sufijo numérico
 /// (con al menos 8 dígitos: "+57 300 111 2233" == "3001112233").
 pub fn same_contact(a: &str, b: &str) -> bool {
+    // Cubre los nombres que `contact_identity` deja vacíos (otros alfabetos, emojis).
+    if crate::uia_app::same_recipient(a, b) {
+        return true;
+    }
     let ka = contact_identity(a);
     let kb = contact_identity(b);
     if ka == kb {
@@ -230,7 +234,7 @@ pub fn optout_add(path: &Path, contact: &str) -> Result<Value, String> {
 /// ¿El contacto está en la lista de opt-out?
 pub fn is_opted_out(path: &Path, to: &str) -> Result<bool, String> {
     let list = load_optout(path)?;
-    Ok(!contact_identity(to).is_empty() && list.iter().any(|x| same_contact(x, to)))
+    Ok(list.iter().any(|x| same_contact(x, to)))
 }
 
 // --- Plantillas ---
@@ -684,6 +688,16 @@ mod tests {
         assert!(err.contains("wa-config"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{esto no es json");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn optout_segun_los_casos_compartidos() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/recipients.json");
+        let cases: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for c in cases["optOut"].as_array().unwrap() {
+            let (a, b) = (c[0].as_str().unwrap(), c[1].as_str().unwrap());
+            assert_eq!(same_contact(a, b), c[2].as_bool().unwrap(), "{a:?} / {b:?}");
+        }
     }
 
     #[test]

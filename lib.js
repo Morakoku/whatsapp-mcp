@@ -26,6 +26,49 @@ function sameRecipient(name, target) {
   return phone.test(x) && phone.test(y) && (x.endsWith(y) || y.endsWith(x));
 }
 
+// ¿`to` es alguien de la lista de "no contactar"? Más amplio que sameRecipient a propósito:
+// ante la duda no se escribe. Misma semántica que assistant::same_contact (Rust).
+function sameOptOut(listed, to) {
+  const identity = (s) => {
+    const n = normalizeTo(s);
+    const digits = n.replace(/[^0-9]/g, '');
+    return digits.length >= 6 ? digits : n.toLowerCase().normalize('NFD').replace(/[^a-z0-9]/g, '');
+  };
+  const a = identity(listed), b = identity(to);
+  return sameRecipient(listed, to) || (a !== '' && a === b) || sameRecipient(a, b);
+}
+
+// Lista de "no contactar" (array o { contacts: [] }), compartida con el motor Rust. Sin
+// archivo está vacía; si existe pero no se entiende lanza error: darla por vacía permitiría
+// escribir a quien pidió que no.
+function loadOptOut(file) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw new Error(`wa-optout.json ilegible: ${e.message}`);
+  }
+  let value;
+  try { value = JSON.parse(text.replace(/^\uFEFF/, '')); } catch (e) { throw new Error(`wa-optout.json ilegible: ${e.message}`); }
+  const list = value && !Array.isArray(value) ? value.contacts : value;
+  if (!Array.isArray(list) || !list.every(x => typeof x === 'string')) throw new Error('wa-optout.json ilegible: debe ser una lista de textos');
+  return list;
+}
+
+// Añade un contacto sin duplicar. Escribe en un temporal para no dejar la lista a medias.
+function addOptOut(file, contact) {
+  const c = normalizeTo(contact);
+  const contacts = loadOptOut(file);
+  const added = !contacts.some(x => sameOptOut(x, c));
+  if (added) {
+    contacts.push(c);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(contacts, null, 2));
+    fs.renameSync(tmp, file);
+  }
+  return { added, contact: c, total: contacts.length, contacts };
+}
+
 // Entero acotado con valor por defecto.
 function clampInt(value, { min = 1, max = 50, def = 12 } = {}) {
   const n = Number(value);
@@ -307,7 +350,7 @@ function safeJson(text, fallback = null) {
 }
 
 module.exports = {
-  normalizeTo, sameRecipient, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate,
+  normalizeTo, sameRecipient, sameOptOut, loadOptOut, addOptOut, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate,
   resolveMedia, allowlistMatch,
   escapeRegExp, labelPattern, mimeTypeFor, parseBrowseTabs, pickWaTab, parseMessageMeta,
   messageDirection, formatMessagesText, formatChatsText, formatSearchText, maskDigits,

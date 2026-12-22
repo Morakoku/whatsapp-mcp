@@ -105,7 +105,8 @@ Si usas el motor Rust, cierra tu agente y vuelve a compilarlo. Después, reinici
 | Usar WhatsApp Web en segundo plano | ✅ | ✅ |
 | Responder citando, reenviar y borrar desde la app | — | ✅ |
 | Resumir no leídos y exportar chats | — | ✅ |
-| Plantillas, lista de exclusión y envío de campañas | — | ✅ |
+| Respetar la lista de «no contactar» | ✅ | ✅ |
+| Plantillas y envío de campañas | — | ✅ |
 
 Hay dos formas de trabajar:
 
