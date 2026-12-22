@@ -7,6 +7,7 @@
 //! y descargar media (`downloadmedia`).
 //! Los helpers de matching son puros y se prueban sin tocar la app real.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use uiautomation::core::UIAutomation;
@@ -983,66 +984,211 @@ impl WaApp {
         Ok(format!("Respuesta enviada a {contact} (UIA)."))
     }
 
-    /// Reenvía el último mensaje de `contact` al chat `target`.
-    pub fn forward(&self, contact: &str, target: &str) -> Result<String, String> {
-        let target = target.trim();
+    /// Identificadores de los elementos visibles de unos tipos (para distinguir lo
+    /// que ya estaba en la ventana de lo que aparece al abrir un diálogo).
+    fn element_ids(&self, win: &UIElement, types: &[ControlType]) -> HashSet<Vec<i32>> {
+        types
+            .iter()
+            .flat_map(|ct| self.elements_of(win, *ct, 30, 250))
+            .filter_map(|e| e.get_runtime_id().ok())
+            .collect()
+    }
+
+    /// Elementos visibles de un tipo que no estaban en `before`. Lo que no se puede
+    /// identificar se descarta: ante la duda no es del diálogo.
+    fn new_elements(
+        &self,
+        win: &UIElement,
+        ct: ControlType,
+        before: &HashSet<Vec<i32>>,
+    ) -> Vec<UIElement> {
+        self.elements_of(win, ct, 30, 250)
+            .into_iter()
+            .filter(|e| {
+                is_visible(e)
+                    && e.get_runtime_id()
+                        .map(|id| !before.contains(&id))
+                        .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// Título (primer texto) y nombre completo de una fila del diálogo de reenvío.
+    fn forward_row(&self, row: &UIElement) -> ForwardRow {
+        let title = self
+            .elements_of(row, ControlType::Text, 8, 0)
+            .iter()
+            .map(|t| collapse_ws(&name_of(t)))
+            .find(|n| !n.is_empty())
+            .unwrap_or_default();
+        ForwardRow {
+            title,
+            label: collapse_ws(&name_of(row)),
+        }
+    }
+
+    /// Cierra el diálogo de reenvío (Esc puede limpiar antes su buscador).
+    fn close_forward_dialog(&self, search: &UIElement) {
+        for _ in 0..3 {
+            if !is_visible(search) {
+                return;
+            }
+            let _ = self.send_keys("{esc}");
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+
+    /// Reenvía el último mensaje de `contact` al chat `target`. En `dry_run` elige y
+    /// comprueba el destinatario, y cierra el diálogo sin enviar.
+    ///
+    /// Solo usa elementos que aparecen con el diálogo (nunca la lista de chats de
+    /// detrás) y exige una única fila con el nombre exacto de `target`.
+    pub fn forward(&self, contact: &str, target: &str, dry_run: bool) -> Result<String, String> {
+        let target = target.trim().trim_start_matches('@');
         if target.is_empty() {
             return Err("Falta el chat destino del reenvío.".to_string());
         }
         self.open_chat(contact)?;
         let win = self.window()?;
+        let before = self.element_ids(
+            &win,
+            &[
+                ControlType::Edit,
+                ControlType::DataItem,
+                ControlType::ListItem,
+                ControlType::CheckBox,
+                ControlType::Button,
+                ControlType::Text,
+            ],
+        );
         self.open_last_message_menu(&win)?;
         self.click_menu_item(&win, &["Forward", "Reenviar"])?;
-        let fsearch = wait_until(8000, 200, || {
-            self.elements_of(&win, ControlType::Edit, 20, 250)
+        let search = wait_until(8000, 200, || {
+            self.new_elements(&win, ControlType::Edit, &before)
                 .into_iter()
-                .find(|e| {
-                    let Ok(r) = e.get_bounding_rectangle() else {
-                        return false;
-                    };
-                    if r.get_width() <= 0 {
-                        return false;
-                    }
-                    let n = name_of(e).to_lowercase();
-                    !(n.starts_with("type a message") || n.starts_with("escribir un mensaje"))
-                })
-        })
-        .ok_or("No apareció el diálogo de reenvío.")?;
-        fsearch.set_focus().map_err(|e| e.to_string())?;
-        self.set_text(&fsearch, target)?;
-        let _row = wait_until(6000, 200, || {
-            self.chat_rows(&win)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|r| name_matches(&name_of(r), target))
-        })
-        .ok_or_else(|| format!("No se encontró el destino '{target}' en el diálogo de reenvío."))?;
-        self.send_keys("{down}")?;
-        std::thread::sleep(Duration::from_millis(250));
-        self.press_enter()?;
-        std::thread::sleep(Duration::from_millis(900));
-        // Si el diálogo quedó abierto, pulsar su botón de enviar (está sobre el composer).
-        let composer_top = self
-            .message_edit(&win)
-            .ok()
-            .and_then(|e| e.get_bounding_rectangle().ok())
-            .map(|r| r.get_top())
-            .unwrap_or(i32::MAX);
-        let send = self
-            .elements_of(&win, ControlType::Button, 25, 250)
-            .into_iter()
-            .find(|b| {
-                let Ok(r) = b.get_bounding_rectangle() else {
-                    return false;
-                };
-                r.get_width() > 0
-                    && r.get_top() < composer_top - 80
-                    && label_matches(&name_of(b), &["Send", "Enviar"])
-            });
-        if let Some(send) = send {
-            let _ = self.activate_element(&send);
-            std::thread::sleep(Duration::from_millis(700));
+                .next()
+        });
+        let Some(search) = search else {
+            let _ = self.send_keys("{esc}");
+            return Err("No apareció el diálogo de reenvío.".to_string());
+        };
+        let result = self.forward_in_dialog(&win, &search, &before, target, dry_run);
+        if dry_run || result.is_err() {
+            self.close_forward_dialog(&search);
         }
+        result
+    }
+
+    fn forward_in_dialog(
+        &self,
+        win: &UIElement,
+        search: &UIElement,
+        before: &HashSet<Vec<i32>>,
+        target: &str,
+        dry_run: bool,
+    ) -> Result<String, String> {
+        self.set_text_keys(search, target)?;
+        let area = search.get_bounding_rectangle().map_err(|e| e.to_string())?;
+        // Espera a ver al mismo destinatario, sin ambigüedad, en 3 sondeos seguidos.
+        let mut problem = String::new();
+        let mut last = String::new();
+        let mut repeats = 0;
+        let row = wait_until(WAIT_MS, 250, || {
+            // Un solo tipo de control: así una fila anidada no cuenta dos veces.
+            let rows = [
+                ControlType::DataItem,
+                ControlType::ListItem,
+                ControlType::CheckBox,
+            ]
+            .into_iter()
+            .map(|ct| {
+                self.new_elements(win, ct, before)
+                    .into_iter()
+                    .filter(|e| {
+                        e.get_bounding_rectangle()
+                            .map(|r| {
+                                let center = (r.get_left() + r.get_right()) / 2;
+                                r.get_top() >= area.get_bottom()
+                                    && center >= area.get_left() - 80
+                                    && center <= area.get_right() + 80
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .find(|rows| !rows.is_empty())
+            .unwrap_or_default();
+            let info: Vec<ForwardRow> = rows.iter().map(|r| self.forward_row(r)).collect();
+            match pick_forward_row(&info, target) {
+                Ok(i) => {
+                    repeats = if info[i].label == last {
+                        repeats + 1
+                    } else {
+                        0
+                    };
+                    last = info[i].label.clone();
+                    (repeats >= 2).then(|| rows[i].clone())
+                }
+                Err(e) => {
+                    problem = e;
+                    repeats = 0;
+                    last.clear();
+                    None
+                }
+            }
+        })
+        .ok_or_else(|| {
+            if problem.is_empty() {
+                format!("La lista de reenvío no se estabilizó para '{target}'.")
+            } else {
+                problem.clone()
+            }
+        })?;
+
+        self.activate_element(&row)?;
+        // La lista recicla filas: comprobar que la activada sigue siendo la misma.
+        pick_forward_row(&[self.forward_row(&row)], target)
+            .map_err(|_| format!("La fila de '{target}' cambió al seleccionarla."))?;
+        let send = wait_until(4000, 200, || {
+            self.new_elements(win, ControlType::Button, before)
+                .into_iter()
+                .find(|b| label_matches(&name_of(b), &["Send", "Enviar"]))
+        })
+        .ok_or("No apareció el botón de enviar del diálogo de reenvío.")?;
+        // El pie del diálogo, a la altura del botón, nombra a los seleccionados.
+        let bar = send.get_bounding_rectangle().map_err(|e| e.to_string())?;
+        let selected: Vec<String> = self
+            .new_elements(win, ControlType::Text, before)
+            .iter()
+            .filter(|t| {
+                t.get_bounding_rectangle()
+                    .map(|r| {
+                        let center = (r.get_top() + r.get_bottom()) / 2;
+                        center >= bar.get_top()
+                            && center <= bar.get_bottom()
+                            && r.get_right() <= bar.get_left()
+                    })
+                    .unwrap_or(false)
+            })
+            .map(name_of)
+            .collect();
+        if !forward_selection_ok(&selected, target) {
+            return Err(format!(
+                "El diálogo no muestra solo a '{target}' como destinatario (muestra: '{}').",
+                selected.join(" | ")
+            ));
+        }
+        if dry_run {
+            return Ok(format!(
+                "DryRun: destinatario '{target}' comprobado; no se reenvió nada."
+            ));
+        }
+        // A partir de aquí no se reintenta: el mensaje pudo salir.
+        self.activate_element(&send)
+            .map_err(|e| format!("{MAYBE_SENT_PREFIX} falló el botón de reenviar: {e}"))?;
+        wait_until(6000, 200, || (!is_visible(search)).then_some(())).ok_or_else(|| {
+            format!("{MAYBE_SENT_PREFIX} el diálogo de reenvío a '{target}' sigue abierto; revisa el chat antes de repetir.")
+        })?;
         Ok(format!("Último mensaje reenviado a {target} (UIA)."))
     }
 
@@ -1094,6 +1240,13 @@ fn header_bottom(win: &UIElement) -> i32 {
     win.get_bounding_rectangle()
         .map(|r| r.get_top() + HEADER_HEIGHT)
         .unwrap_or(HEADER_HEIGHT)
+}
+
+/// ¿El elemento sigue en pantalla? (los ya destruidos fallan al leer su rectángulo)
+fn is_visible(el: &UIElement) -> bool {
+    el.get_bounding_rectangle()
+        .map(|r| r.get_right() > r.get_left() && r.get_bottom() > r.get_top())
+        .unwrap_or(false)
 }
 
 /// Nombre visible de un elemento (vacío si falla).
@@ -1197,6 +1350,88 @@ pub fn name_matches(haystack: &str, needle: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Fila del diálogo de reenvío: título (vacío si no se expone) y nombre completo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardRow {
+    pub title: String,
+    pub label: String,
+}
+
+/// Palabras de un nombre, sin acentos, mayúsculas ni signos (conserva otros alfabetos).
+fn name_words(s: &str) -> Vec<String> {
+    let folded: String = s
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            crate::util::fold(&c.to_string())
+                .chars()
+                .next()
+                .unwrap_or(if c.is_alphanumeric() { c } else { ' ' })
+        })
+        .collect();
+    folded.split_whitespace().map(str::to_string).collect()
+}
+
+/// ¿`name` es exactamente `target`? Nombre completo o el mismo teléfono (con o sin
+/// código de país). A diferencia de [`name_matches`], "Ana" no es "Mariana" ni "Ana Ruiz".
+pub fn same_recipient(name: &str, target: &str) -> bool {
+    let (n, t) = (name_words(name), name_words(target));
+    if n.is_empty() || t.is_empty() {
+        // Solo emoji o símbolos: únicamente vale la igualdad literal.
+        return !target.trim().is_empty() && name.trim() == target.trim();
+    }
+    if n == t {
+        return true;
+    }
+    let (dn, dt) = (n.concat(), t.concat());
+    let phone = |d: &str| d.len() >= 8 && d.chars().all(|c| c.is_ascii_digit());
+    phone(&dn) && phone(&dt) && (dn.ends_with(&dt) || dt.ends_with(&dn))
+}
+
+/// Elige la única fila que es exactamente `target`. Con cero o varias, error: un
+/// reenvío no se puede deshacer, así que no se adivina.
+pub fn pick_forward_row(rows: &[ForwardRow], target: &str) -> Result<usize, String> {
+    let shown = |r: &ForwardRow| {
+        if r.title.is_empty() {
+            r.label.clone()
+        } else {
+            r.title.clone()
+        }
+    };
+    let hits: Vec<usize> = (0..rows.len())
+        .filter(|i| same_recipient(&shown(&rows[*i]), target))
+        .collect();
+    match hits.as_slice() {
+        [i] => Ok(*i),
+        [] if rows.is_empty() => Err(format!(
+            "No se encontró el destino '{target}' en el diálogo de reenvío."
+        )),
+        [] => {
+            Err(format!(
+            "Ningún destino se llama exactamente '{target}'. Aparecen: {}. Usa el nombre completo.",
+            rows.iter().take(5).map(shown).collect::<Vec<_>>().join(", ")
+        ))
+        }
+        _ => Err(format!(
+            "Hay {} destinos llamados '{target}': no se reenvía para no equivocarse de persona.",
+            hits.len()
+        )),
+    }
+}
+
+/// ¿El pie del diálogo muestra solo a `target`? Si no expone nombres se acepta: la
+/// fila ya se comprobó antes y después de seleccionarla.
+pub fn forward_selection_ok(texts: &[String], target: &str) -> bool {
+    let names: Vec<&String> = texts
+        .iter()
+        .filter(|t| {
+            let words = name_words(t);
+            !words.is_empty() && !words.iter().any(|w| w.starts_with("selec"))
+        })
+        .collect();
+    names.iter().all(|n| same_recipient(n, target))
 }
 
 /// Cuenta las horas `HH:MM` de un texto (los contenedores juntan varias).
@@ -1889,6 +2124,63 @@ mod tests {
         assert!(!name_matches("Ana", "Supermercado Ana Bolena"));
         assert!(!name_matches("", "ana"));
         assert!(!name_matches("ana", ""));
+    }
+
+    fn fwd(title: &str, label: &str) -> ForwardRow {
+        ForwardRow {
+            title: title.to_string(),
+            label: label.to_string(),
+        }
+    }
+
+    #[test]
+    fn reenvio_exige_el_nombre_exacto() {
+        let rows = [
+            fwd("Mariana", "Mariana Disponible"),
+            fwd("Ana Ruiz", "Ana Ruiz Ocupada"),
+            fwd("Ana", "Ana Hola"),
+        ];
+        // Antes se elegía siempre la primera fila (Mariana).
+        assert_eq!(pick_forward_row(&rows, "ana"), Ok(2));
+        assert_eq!(pick_forward_row(&rows, "Ana Ruíz"), Ok(1));
+        let err = pick_forward_row(&rows[..2], "Ana").unwrap_err();
+        assert!(err.contains("Mariana, Ana Ruiz"), "{err}");
+        // El texto de estado no cuenta como nombre.
+        assert!(pick_forward_row(&[fwd("Beto", "Beto Ana")], "Ana").is_err());
+        assert!(pick_forward_row(&[], "Ana").is_err());
+        // Sin título expuesto se usa el nombre completo de la fila.
+        assert_eq!(pick_forward_row(&[fwd("", "José")], "jose"), Ok(0));
+    }
+
+    #[test]
+    fn reenvio_no_adivina_entre_homonimos() {
+        let rows = [fwd("Ana", "Ana Hola"), fwd("Ana", "Ana Ocupada")];
+        let err = pick_forward_row(&rows, "Ana").unwrap_err();
+        assert!(err.contains("2 destinos"), "{err}");
+    }
+
+    #[test]
+    fn mismo_destinatario_por_telefono_y_otros_alfabetos() {
+        assert!(same_recipient("+57 300 111 2233", "3001112233"));
+        assert!(same_recipient("300 111 2233", "+573001112233"));
+        assert!(!same_recipient("+57 300 111 2234", "3001112233"));
+        assert!(!same_recipient("Ana 3001112233", "3001112233"));
+        assert!(same_recipient("Иван", "иван"));
+        assert!(!same_recipient("Иван", "Олег"));
+        assert!(same_recipient("🔥", "🔥"));
+        assert!(!same_recipient("🔥", "🎉"));
+        assert!(!same_recipient("", ""));
+    }
+
+    #[test]
+    fn pie_del_reenvio_solo_admite_al_destinatario() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(forward_selection_ok(&t(&["Ana"]), "Ana"));
+        assert!(forward_selection_ok(&t(&["1 seleccionado", "Ana"]), "Ana"));
+        assert!(forward_selection_ok(&[], "Ana"));
+        assert!(!forward_selection_ok(&t(&["Beto"]), "Ana"));
+        assert!(!forward_selection_ok(&t(&["Ana, Beto"]), "Ana"));
+        assert!(!forward_selection_ok(&t(&["Ana", "Beto"]), "Ana"));
     }
 
     #[test]

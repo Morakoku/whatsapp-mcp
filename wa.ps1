@@ -15,7 +15,6 @@
     wa.ps1 groupinfo -To "@grupo"
     wa.ps1 contactinfo [-To "@contacto"]
     wa.ps1 reply    -To "@contacto" -Text "respuesta" [-Slow] [-DryRun]
-    wa.ps1 forward  -To "@origen" -Target "@destino"
     wa.ps1 delete   -To "@contacto" -ConfirmDelete
     wa.ps1 downloadmedia -To "@contacto"
     wa.ps1 archive  [-To "@contacto"] [-Unarchive]
@@ -1395,60 +1394,8 @@ switch ($Command) {
     }
   }
   'forward' {
-    if (-not $Target) { throw 'Falta -Target (chat destino del reenvío).' }
-    Invoke-WithRecovery 'preparar reenvío' {
-      $w = $script:WaWin
-      Open-Chat $w $To
-      Open-LastMessageMenu $w | Out-Null
-      Click-MenuItem $w @('Forward', 'Reenviar')
-      $fsearch = Wait-Until -TimeoutMs 8000 {
-        $edits = Find-All-By $w $CT::Edit
-        foreach ($e in $edits) {
-          try {
-            $r = $e.Current.BoundingRectangle
-            if ($r.Width -le 0) { continue }
-            if ($e.Current.Name -match 'Type a message|Escribir un mensaje') { continue }
-            return $e
-          } catch { }
-        }
-        return $null
-      }
-      if (-not $fsearch) { throw 'No apareció el diálogo de reenvío.' }
-      $fsearch.SetFocus()
-      Set-ElementText $fsearch $Target | Out-Null
-      $row = Wait-Until -TimeoutMs 6000 {
-        $rows = Find-All-By $w $CT::DataItem
-        foreach ($r in $rows) {
-          try { if (Test-NameMatch $r.Current.Name $Target) { return $r } } catch { }
-        }
-        return $null
-      }
-      if (-not $row) { throw "No se encontró el destino '$Target' en el diálogo de reenvío." }
-    }
-    Send-Keys '{DOWN}'
-    Start-Sleep -Milliseconds 250
-    Send-Keys '{ENTER}'
-    Start-Sleep -Milliseconds 900
-    # Si el diálogo queda abierto, pulsar su botón de enviar (está por encima del composer)
-    $composer = Get-MessageEdit $script:WaWin
-    $maxY = 99999
-    if ($composer) { try { $maxY = [int]$composer.Current.BoundingRectangle.Y - 80 } catch { } }
-    $sendBtn = $null
-    $buttons = Find-All-By $script:WaWin $CT::Button
-    foreach ($b in $buttons) {
-      try {
-        $n = $b.Current.Name
-        $r = $b.Current.BoundingRectangle
-        if ($r.Width -le 0) { continue }
-        if ($r.Y -ge $maxY) { continue }
-        if ($n -match '^(Send|Enviar)') { $sendBtn = $b; break }
-      } catch { }
-    }
-    if ($sendBtn) {
-      Click-Element $sendBtn | Out-Null
-      Start-Sleep -Milliseconds 700
-    }
-    Write-Output "Último mensaje reenviado a $Target."
+    # Retirado: elegía la primera fila del diálogo sin comprobar quién era.
+    throw 'El reenvío solo está disponible con wa_forward (motor Rust), que comprueba el destinatario.'
   }
   'delete' {
     if (-not $ConfirmDelete) { throw 'Borrar un mensaje requiere -ConfirmDelete (confirmación explícita).' }

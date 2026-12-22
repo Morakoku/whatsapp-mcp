@@ -460,9 +460,11 @@ fn audit(ctx: &Ctx, entry: Value) {
     // privacyMode (#63): nunca dejar el número completo del contacto en disco.
     if ctx.cfg.privacy_mode {
         if let Some(o) = obj.as_object_mut() {
-            if let Some(to) = o.get("to").and_then(Value::as_str) {
-                let masked = util::mask_contact(to);
-                o.insert("to".to_string(), json!(masked));
+            for field in ["to", "target"] {
+                if let Some(contact) = o.get(field).and_then(Value::as_str) {
+                    let masked = util::mask_contact(contact);
+                    o.insert(field.to_string(), json!(masked));
+                }
             }
         }
     }
@@ -559,7 +561,8 @@ fn uia_run(args: &[&str]) -> Result<String, String> {
         "forward" => {
             let to = args.get(1).ok_or("Falta el contacto.")?;
             let target = args.get(2).ok_or("Falta el chat destino.")?;
-            app.forward(to, target)
+            let dry = args.get(3).copied() == Some("dry");
+            app.forward(to, target, dry)
         }
         "delete" => {
             let to = args.get(1).ok_or("Falta el contacto.")?;
@@ -833,9 +836,13 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
     {
         return ToolOut::err("Falta el parámetro \"text\" (string no vacío). Ejemplo: {\"to\": \"3000000000\", \"text\": \"Hola\", \"dryRun\": true}");
     }
-    let target = a.get("target").and_then(Value::as_str).unwrap_or("");
+    let target = a
+        .get("target")
+        .and_then(Value::as_str)
+        .map(util::normalize_to)
+        .unwrap_or_default();
     if name == "wa_forward" {
-        if target.trim().is_empty() {
+        if target.is_empty() {
             return ToolOut::err("Falta el parámetro \"target\" (chat destino del reenvío). Ejemplo: {\"to\": \"@origen\", \"target\": \"@destino\"}.");
         }
         if target.starts_with('-') {
@@ -899,7 +906,10 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
             | "waweb_send_file"
             | "wa_reply"
             | "waweb_reply"
+            | "wa_forward"
     );
+    // Quien recibe el mensaje: en un reenvío es el destino, no el chat de origen.
+    let recipient = if name == "wa_forward" { &target } else { &to };
     // Serializa todo el ciclo de envío (límites → ejecución → registro): dos llamadas
     // concurrentes no deben saltarse cooldown, límite diario ni idempotencia.
     let _send_guard = if is_send {
@@ -941,7 +951,7 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
     }
     let real_send = is_send && !dry;
     if real_send {
-        if let Err(e) = check_policy(ctx, &to) {
+        if let Err(e) = check_policy(ctx, recipient) {
             return ToolOut::err(e);
         }
         idem_reserve(ctx, idem_key);
@@ -1071,12 +1081,19 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
             let mode = if dry { "dry" } else { "real" };
             native_or_ps(ctx, &["reply", to.as_str(), text, mode], &argv, key)
         }
-        "wa_forward" => native_or_ps(
-            ctx,
-            &["forward", to.as_str(), target],
-            &["forward", "-To", to.as_str(), "-Target", target],
-            key,
-        ),
+        "wa_forward" => {
+            // Sin respaldo de PowerShell: solo la UIA nativa comprueba el destinatario.
+            if ctx.force_ps {
+                ToolOut::err("wa_forward requiere UIA nativa (quita WA_FORCE_PS).")
+            } else {
+                let mode = if dry { "dry" } else { "real" };
+                ToolOut::from_result(run_uia(
+                    ctx,
+                    &["forward", to.as_str(), target.as_str(), mode],
+                    key,
+                ))
+            }
+        }
         "wa_delete_message" => {
             if dry {
                 // Un dryRun jamás debe caer a un borrado real por PowerShell.
@@ -1718,7 +1735,7 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
 
     if (real_send && !out.is_error) || (real_send && out.text.contains(uia_app::MAYBE_SENT_PREFIX))
     {
-        register_send(ctx, &to);
+        register_send(ctx, recipient);
     }
     if is_send && !dry {
         idem_store(ctx, idem_key, &out);
@@ -1726,8 +1743,7 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
     let audit_action = is_send
         || matches!(
             name,
-            "wa_forward"
-                | "wa_delete_message"
+            "wa_delete_message"
                 | "wa_download_media"
                 | "wa_mark_read"
                 | "wa_export_chat"
@@ -2341,15 +2357,6 @@ mod tests {
             recording_runner(calls_log()),
         );
 
-        assert!(
-            !dispatch(
-                &ctx,
-                "wa_forward",
-                &json!({"to":"3001112233","target":"@destino"}),
-                "k1"
-            )
-            .is_error
-        );
         let sin_confirmar = dispatch(&ctx, "wa_delete_message", &json!({"to":"3001112233"}), "k2");
         assert!(sin_confirmar.is_error);
         assert!(sin_confirmar.text.contains("confirmDelete"));
@@ -2386,7 +2393,6 @@ mod tests {
 
         let log: Vec<String> = calls.lock().unwrap().iter().map(|c| c.join(" ")).collect();
         let has = |s: &str| log.iter().any(|l| l == s);
-        assert!(has("forward -To 3001112233 -Target @destino"), "{log:?}");
         assert!(has("delete -To 3001112233 -ConfirmDelete"), "{log:?}");
         assert!(
             has("searchchat -To 3001112233 -Text factura -Limit 5"),
@@ -3205,13 +3211,13 @@ mod tests {
         let fwd = dispatch(
             &ctx,
             "wa_forward",
-            &json!({"to":"3001112233","target":"@destino"}),
+            &json!({"to":"3001112233","target":"@destino","confirm":true}),
             "k1",
         );
         assert!(!fwd.is_error, "{}", fwd.text);
         assert_eq!(
             uia_calls.lock().unwrap()[0].join(" "),
-            "forward 3001112233 @destino"
+            "forward 3001112233 @destino real"
         );
 
         let sin_confirmar = dispatch(&ctx, "wa_delete_message", &json!({"to":"3001112233"}), "k2");
@@ -3241,6 +3247,90 @@ mod tests {
             uia_calls.lock().unwrap()[2].join(" "),
             "delete 3001112233 real"
         );
+        assert!(ps_calls.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forward_pasa_por_los_frenos_del_destinatario() {
+        let dir = temp_dir("fwd-gates");
+        let uia_calls = calls_log();
+        let ps_calls = calls_log();
+        let mut ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(uia_calls.clone(), false),
+        );
+        let fwd = |ctx: &Ctx, extra: Value| {
+            let mut args = json!({ "to": "@origen", "target": "+57 300 111 2233" });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            dispatch(ctx, "wa_forward", &args, "k1")
+        };
+
+        // Sin confirm ni dryRun, o con --no-send, no se toca WhatsApp.
+        assert!(fwd(&ctx, json!({})).text.contains("bloqueado"));
+        ctx.cfg.no_send = true;
+        assert!(fwd(&ctx, json!({ "confirm": true }))
+            .text
+            .contains("--no-send"));
+        ctx.cfg.no_send = false;
+        assert!(uia_calls.lock().unwrap().is_empty());
+
+        // dryRun comprueba el destino y no cuenta como envío.
+        assert!(!fwd(&ctx, json!({ "dryRun": true })).is_error);
+        assert_eq!(
+            uia_calls.lock().unwrap()[0].join(" "),
+            "forward @origen +573001112233 dry"
+        );
+        assert!(ctx.state.lock().unwrap().contacts.is_empty());
+
+        // La lista blanca y el opt-out miran al destino, no al chat de origen.
+        ctx.cfg.allowlist = vec!["@origen".to_string()];
+        assert!(fwd(&ctx, json!({ "confirm": true }))
+            .text
+            .contains("lista blanca"));
+        ctx.cfg.allowlist.clear();
+        let optout = dir.join("wa-optout.json");
+        assistant::optout_add(&optout, "3001112233").unwrap();
+        assert!(fwd(&ctx, json!({ "confirm": true }))
+            .text
+            .contains("opt-out"));
+        std::fs::remove_file(&optout).unwrap();
+        assert_eq!(uia_calls.lock().unwrap().len(), 1);
+
+        // El envío real se registra a nombre del destino y activa su cooldown.
+        assert!(!fwd(&ctx, json!({ "confirm": true })).is_error);
+        {
+            let st = ctx.state.lock().unwrap();
+            assert_eq!(st.contacts.len(), 1);
+            assert!(st.contacts.contains_key("573001112233"));
+        }
+        assert!(fwd(&ctx, json!({ "confirm": true }))
+            .text
+            .contains("Cooldown"));
+        assert!(ps_calls.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forward_nunca_cae_a_powershell() {
+        let dir = temp_dir("fwd-sin-ps");
+        let ps_calls = calls_log();
+        let mut ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps_calls.clone()),
+            recording_runner(calls_log()),
+            recording_uia(calls_log(), true),
+        );
+        let args = json!({ "to": "@origen", "target": "@destino", "confirm": true });
+        assert!(dispatch(&ctx, "wa_forward", &args, "k1").is_error);
+        ctx.force_ps = true;
+        assert!(dispatch(&ctx, "wa_forward", &args, "k2")
+            .text
+            .contains("UIA nativa"));
         assert!(ps_calls.lock().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }

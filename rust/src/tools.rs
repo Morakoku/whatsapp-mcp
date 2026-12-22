@@ -22,7 +22,7 @@ fn to_param() -> Value {
 }
 
 fn target_param() -> Value {
-    json!({ "type": "string", "description": "Chat destino del reenvío (contacto, número o grupo)" })
+    json!({ "type": "string", "description": "Chat destino del reenvío: nombre exacto como aparece en WhatsApp, o número si no está guardado" })
 }
 
 fn send_extra() -> Value {
@@ -110,8 +110,11 @@ fn build_tools() -> Vec<Value> {
                 "to": to_param(), "text": { "type": "string", "description": "Texto de la respuesta" },
                 "dryRun": extra["dryRun"].clone(), "confirm": extra["confirm"].clone(), "idempotencyKey": extra["idempotencyKey"].clone()
             }, "required": ["to", "text"], "additionalProperties": false }), false, true),
-        tool("wa_forward", "Reenviar último mensaje", "Reenvía el último mensaje del chat \"to\" al chat \"target\". Acción real e irreversible (no se puede deshacer).",
-            json!({ "type": "object", "properties": { "to": to_param(), "target": target_param() }, "required": ["to", "target"], "additionalProperties": false }), false, true),
+        tool("wa_forward", "Reenviar último mensaje", "Reenvía el último mensaje del chat \"to\" al chat \"target\". Exige el nombre exacto del destino y falla si hay duda. Acción real e irreversible: dryRun:true primero (comprueba el destinatario sin enviar); confirm:true para enviar.",
+            json!({ "type": "object", "properties": {
+                "to": to_param(), "target": target_param(),
+                "dryRun": extra["dryRun"].clone(), "confirm": extra["confirm"].clone(), "idempotencyKey": extra["idempotencyKey"].clone()
+            }, "required": ["to", "target"], "additionalProperties": false }), false, true),
         tool("wa_delete_message", "Borrar último mensaje", "Borra el último mensaje del chat (para todos si WhatsApp lo permite). Irreversible: exige confirmDelete:true. dryRun:true abre el diálogo de borrado y lo cancela sin borrar.",
             json!({ "type": "object", "properties": {
                 "to": to_param(),
