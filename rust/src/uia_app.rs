@@ -198,6 +198,22 @@ impl WaApp {
         Ok("keys")
     }
 
+    /// Escribe solo con teclas reales (foco + Ctrl+A + Supr + texto), sin
+    /// ValuePattern. Imprescindible en el buscador de chats: `SetValue` deja el
+    /// valor "puesto" al leerlo de vuelta, pero WhatsApp no filtra la lista sin
+    /// eventos de teclado (el texto se veía en la caja y nada se movía).
+    pub fn set_text_keys(&self, el: &UIElement, text: &str) -> Result<(), String> {
+        el.set_focus().map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(120));
+        let kb = Keyboard::new().interval(10);
+        kb.send_keys("{ctrl}a").map_err(|e| e.to_string())?;
+        kb.send_keys("{del}").map_err(|e| e.to_string())?;
+        if !text.is_empty() {
+            kb.send_text(text).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Pulsa teclas especiales en el elemento con foco (formato `{ctrl}a`, `{enter}`…).
     pub fn send_keys(&self, keys: &str) -> Result<(), String> {
         Keyboard::new()
@@ -264,7 +280,7 @@ impl WaApp {
                 Err(e) => {
                     last_err = e;
                     if let Ok(s) = self.search_edit(&win) {
-                        let _ = self.set_text(&s, "");
+                        let _ = self.set_text_keys(&s, "");
                     }
                 }
             }
@@ -274,9 +290,9 @@ impl WaApp {
 
     fn try_open_chat(&self, win: &UIElement, query: &str, contact: &str) -> Result<String, String> {
         let search = self.search_edit(win)?;
-        search.set_focus().map_err(|e| e.to_string())?;
+        // Tecleo real: con ValuePattern el buscador no filtra (ver set_text_keys).
+        self.set_text_keys(&search, query)?;
         std::thread::sleep(Duration::from_millis(150));
-        self.set_text(&search, query)?;
 
         // El filtro se asentó cuando la PRIMERA fila de chat (con hora) es el contacto.
         let first = wait_until(WAIT_MS, 250, || {
@@ -297,7 +313,7 @@ impl WaApp {
             .into_iter()
             .find(|r| {
                 let n = name_of(r);
-                has_time(&n) && name_matches(&n, contact)
+                has_row_stamp(&n) && name_matches(&n, contact)
             })
             .ok_or_else(|| format!("La fila '{first}' desapareció antes de poder abrirla."))?;
         let method = self.activate_row(&target)?;
@@ -1213,6 +1229,79 @@ pub fn has_time(s: &str) -> bool {
     time_count(s) > 0
 }
 
+/// ¿El nombre lleva un sello de fila de chat? Hoy es una hora, pero los chats de
+/// días anteriores muestran "Yesterday"/"Hoy", un día de semana ("Friday") o la
+/// fecha. Exigir solo la hora dejaba fuera a todo chat que no fuera de hoy.
+pub fn has_row_stamp(s: &str) -> bool {
+    if has_time(s) {
+        return true;
+    }
+    let low = s.to_lowercase();
+    const WORDS: [&str; 20] = [
+        "today",
+        "yesterday",
+        "hoy",
+        "ayer",
+        "lunes",
+        "martes",
+        "miércoles",
+        "miercoles",
+        "jueves",
+        "viernes",
+        "sábado",
+        "sabado",
+        "domingo",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ];
+    if WORDS.iter().any(|w| low.contains(w)) {
+        return true;
+    }
+    has_date_stamp(s)
+}
+
+/// ¿Contiene algo como `12/12/2026` o `1/2/26`?
+fn has_date_stamp(s: &str) -> bool {
+    let b: Vec<char> = s.chars().collect();
+    let digit = |i: usize| b.get(i).map(|c| c.is_ascii_digit()).unwrap_or(false);
+    for i in 0..b.len() {
+        // d{1,2}/d{1,2}/d{2,4}
+        let mut j = i;
+        let mut n1 = 0;
+        while digit(j) && n1 < 2 {
+            j += 1;
+            n1 += 1;
+        }
+        if n1 == 0 || b.get(j) != Some(&'/') {
+            continue;
+        }
+        j += 1;
+        let mut n2 = 0;
+        while digit(j) && n2 < 2 {
+            j += 1;
+            n2 += 1;
+        }
+        if n2 == 0 || b.get(j) != Some(&'/') {
+            continue;
+        }
+        j += 1;
+        let mut n3 = 0;
+        while digit(j) && n3 < 4 {
+            j += 1;
+            n3 += 1;
+        }
+        if n3 >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
 /// ¿Es un chat fijado o un mensaje de sistema de fijado?
 pub fn is_pinned_row(name: &str) -> bool {
     let n = name.trim().to_lowercase();
@@ -1227,11 +1316,12 @@ pub fn is_status_name(name: &str) -> bool {
     )
 }
 
-/// Primera fila de chat real: con hora y sin chats fijados ni mensajes de sistema.
+/// Primera fila de chat real: con sello (hora, día o fecha) y sin chats
+/// fijados ni mensajes de sistema.
 pub fn first_chat_row_name(names: &[String]) -> Option<String> {
     names.iter().find_map(|n| {
         let n = n.trim();
-        if n.is_empty() || is_pinned_row(n) || !has_time(n) {
+        if n.is_empty() || is_pinned_row(n) || !has_row_stamp(n) {
             return None;
         }
         Some(n.to_string())
@@ -1776,6 +1866,23 @@ mod tests {
         assert_eq!(first_chat_row_name(&[]), None);
         assert_eq!(first_chat_row_name(&["sin hora".to_string()]), None);
         assert_eq!(first_chat_row_name(&["Se fijó el chat.".to_string()]), None);
+    }
+
+    #[test]
+    fn sello_de_fila_acepta_dia_y_fecha_no_solo_hora() {
+        // El caso real que fallaba: chat del viernes buscado por nombre.
+        assert!(has_row_stamp("Nativa Friday 😱😱😱😱"));
+        assert!(has_row_stamp("Ana Yesterday hola"));
+        assert!(has_row_stamp("Ana Hoy hola"));
+        assert!(has_row_stamp("Ana 12/12/2026 hola"));
+        assert!(has_row_stamp("Ana 4:15 PM"));
+        assert!(!has_row_stamp("sin hora"));
+        assert!(!has_row_stamp("Ana"));
+        let names = vec!["Chats".to_string(), "Nativa Friday 😱".to_string()];
+        assert_eq!(
+            first_chat_row_name(&names).as_deref(),
+            Some("Nativa Friday 😱")
+        );
     }
 
     #[test]

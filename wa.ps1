@@ -94,6 +94,7 @@ public class WaMouse {
     mouse_event(RIGHTUP, 0, 0, 0, IntPtr.Zero);
   }
   public static void Focus(IntPtr h) { ShowWindow(h, 9); SetForegroundWindow(h); }
+  public static void Maximize(IntPtr h) { ShowWindow(h, 3); }
 }
 '@
 }
@@ -247,7 +248,15 @@ function Ensure-WaWindow {
 
 function Activate-Wa($w) {
   $h = [IntPtr]$w.Current.NativeWindowHandle
-  if ($h -ne [IntPtr]::Zero) { [WaMouse]::Focus($h) | Out-Null }
+  if ($h -ne [IntPtr]::Zero) {
+    [WaMouse]::Focus($h) | Out-Null
+    # En ventana angosta WhatsApp oculta la lista de chats (y el buscador) al abrir un chat:
+    # maximizar mantiene lista y conversación visibles y las operaciones estables.
+    try {
+      $r = $w.Current.BoundingRectangle
+      if ($r.Width -gt 0 -and $r.Width -lt 1200) { [WaMouse]::Maximize($h) | Out-Null; Start-Sleep -Milliseconds 500 }
+    } catch { }
+  }
   Start-Sleep -Milliseconds 700
 }
 
@@ -626,33 +635,61 @@ function Open-Chat($win, $contact) {
       # Asegurar que WhatsApp sea la ventana en primer plano antes de enviar teclas
       Activate-Wa $win
       $q = $queries[$attempt % $queries.Count]
-      $search = Get-SearchEdit $win
+      # El buscador puede tardar en reaparecer (ventana recién activada/maximizada
+      # o con texto del intento anterior): esperar hasta 4 s antes de rendirse.
+      $search = Wait-Until -TimeoutMs 4000 { Get-SearchEdit $win }
       if (-not $search) { throw 'No se encontró el buscador de chats.' }
-      # Limpiar restos de intentos anteriores
-      Set-ElementText $search '' | Out-Null
-      Start-Sleep -Milliseconds 400
+      # Limpiar restos y escribir con TECLAS REALES: ValuePattern.SetValue deja el
+      # valor "puesto" al leerlo de vuelta, pero WhatsApp no filtra sin eventos de
+      # teclado del campo (el valor se veía en la caja y la lista no se movía).
       $search.SetFocus()
       Start-Sleep -Milliseconds 250
-      Set-ElementText $search $q | Out-Null
-      # Esperar a que el FILTRO se asiente: la primera FILA DE CHAT (lleva hora) debe ser el contacto
-      $settled = Wait-Until -TimeoutMs 8000 {
+      [System.Windows.Forms.SendKeys]::SendWait('^a')
+      [System.Windows.Forms.SendKeys]::SendWait('{DEL}')
+      Start-Sleep -Milliseconds 300
+      $escapedQ = [regex]::Replace($q, '[+^%~()\[\]{}]', { param($m) '{' + $m.Value + '}' })
+      [System.Windows.Forms.SendKeys]::SendWait($escapedQ)
+      Start-Sleep -Milliseconds 300
+      # Esperar a que el FILTRO se asiente de verdad: la lista debe ser estable
+      # durante 3 sondeos seguidos y contener al contacto. OJO: el sello de la fila
+      # no siempre es una hora: los chats de días anteriores muestran "Yesterday",
+      # un día de semana ("Friday") o la fecha. Exigir \d{1,2}:\d{2} dejaba fuera
+      # a todo chat que no fuera de hoy (p. ej. 'Nativa', del viernes).
+      $rowStamp = '\d{1,2}:\d{2}|today|yesterday|hoy|ayer|lunes|martes|miércoles|miercoles|jueves|viernes|sábado|sabado|domingo|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}/\d{1,2}/\d{2,4}'
+      # OJO: sondeo en bucle normal, NO con Wait-Until: su scriptblock corre en un
+      # scope hijo nuevo cada vez y $stable/$lastSnap/$found se reiniciaban en cada
+      # sondeo, así que la lista NUNCA llegaba a "estable" (timeout siempre).
+      $foundIdx = -1
+      $lastSnap = ''
+      $stable = 0
+      $settled = $false
+      $deadline = (Get-Date).AddMilliseconds(12000)
+      while ((Get-Date) -lt $deadline) {
         $rows = Find-All-By $win $CT::DataItem
-        $first = $null
+        $chatNames = @()
         foreach ($r in $rows) {
           $nm = $null
           try { $nm = $r.Current.Name } catch { }
           if (-not $nm) { continue }
-          if ($nm -notmatch '\d{1,2}:\d{2}') { continue }
-          $first = $nm
-          break
+          if ($nm -notmatch $rowStamp) { continue }
+          $chatNames += ($nm -replace '\s+', ' ')
         }
-        if ($first -and (Test-NameMatch $first $contact)) { return $true }
-        return $null
+        $snap = ($chatNames | Select-Object -First 5) -join '||'
+        if ($snap -eq $lastSnap -and $snap) { $stable++ } else { $stable = 0; $lastSnap = $snap }
+        if ($stable -ge 2) {
+          for ($i = 0; $i -lt $chatNames.Count; $i++) {
+            if (Test-NameMatch $chatNames[$i] $contact) { $foundIdx = $i; $settled = $true; break }
+          }
+          if ($settled) { break }
+        }
+        Start-Sleep -Milliseconds 250
       }
-      if (-not $settled) { throw "El buscador no mostró '$contact' como primer chat." }
-      # Abrir el primer resultado.
-      [System.Windows.Forms.SendKeys]::SendWait('{DOWN}')
-      Start-Sleep -Milliseconds 150
+      if (-not $settled) { throw "El buscador no mostró '$contact' en una lista estable." }
+      # DOWN selecciona la primera fila: bajar (idx+1) veces hasta la fila exacta y abrir.
+      for ($k = 0; $k -le $foundIdx; $k++) {
+        [System.Windows.Forms.SendKeys]::SendWait('{DOWN}')
+        Start-Sleep -Milliseconds 120
+      }
       [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
       # Esperar la caja de mensaje del chat
       $edit = Wait-Until -TimeoutMs 8000 { Get-MessageEdit $win }
@@ -678,7 +715,14 @@ function Open-Chat($win, $contact) {
       return
     } catch {
       $lastErr = $_
-      try { $s = Get-SearchEdit $win; if ($s) { Set-ElementText $s '' | Out-Null } } catch { }
+      try {
+        $s = Get-SearchEdit $win
+        if ($s) {
+          $s.SetFocus()
+          [System.Windows.Forms.SendKeys]::SendWait('^a')
+          [System.Windows.Forms.SendKeys]::SendWait('{DEL}')
+        }
+      } catch { }
       # Si la ventana desapareció, no seguir: que el wrapper de recuperación re-localice.
       $alive = @(Get-WaCandidates)
       if ($alive.Count -eq 0) { throw }
