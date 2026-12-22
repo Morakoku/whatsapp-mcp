@@ -237,7 +237,7 @@ Y en tu cliente (ejemplo con el formato `mcpServers` de Claude/Cursor):
 - `lib.js` - utilidades puras con pruebas unitarias.
 - `campaign.js` - planificador de campañas de reactivación. Ver [CAMPANAS.md](CAMPANAS.md).
 - `i18n.js` - etiquetas ES/EN de la interfaz de WhatsApp y detección de idioma.
-- `tests/` - pruebas (`node --test tests/`).
+- `tests/` - pruebas (`node --test`).
 
 ## Límites conocidos
 

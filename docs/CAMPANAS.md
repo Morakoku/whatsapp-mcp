@@ -135,7 +135,7 @@ La función es **pura**: no toca red, ni WhatsApp, ni disco. `now` y `random` se
 Pruebas:
 
 ```powershell
-node --test tests/campaign.test.js
+node --testcampaign.test.js
 ```
 
 ---

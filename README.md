@@ -1,57 +1,146 @@
-# whatsapp-mcp · Beta 0.1.1
+<img src="assets/banner.svg" alt="whatsapp-mcp: tu agente de IA controla WhatsApp" width="100%">
+
+<div align="center">
+
+**Tu IA lee, busca y responde en tu WhatsApp de siempre.**<br>
+Sin QR y sin cuentas nuevas: usa la sesión que ya tienes abierta en tu PC.
 
 [![CI](https://github.com/Morakoku/whatsapp-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Morakoku/whatsapp-mcp/actions/workflows/ci.yml)
-[![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
 [![Beta 0.1.1](https://img.shields.io/badge/versi%C3%B3n-Beta%200.1.1-orange.svg)](CHANGELOG.md)
+[![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4.svg)](#instalación)
+[![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
 
-<img src="assets/banner.svg" alt="whatsapp-mcp" width="100%">
+[Instalación](#instalación) · [Qué puede hacer](#qué-puede-hacer) · [Seguridad](#seguridad) · [Problemas frecuentes](#problemas-frecuentes) · [Referencia](docs/REFERENCIA.md)
 
-**Dale a tu IA el poder de leer y escribir en tu WhatsApp.**
+</div>
 
-Sin QR, sin cuentas nuevas: usa el WhatsApp que ya tienes abierto en tu PC (misma sesión). Funciona con cualquier agente que hable MCP: OpenCode, Claude, Codex, Cursor…
+![Demo: el agente lee un chat, prepara un borrador y planifica una campaña](assets/demo.gif)
 
-![Demo de whatsapp-mcp](assets/demo.gif)
+Funciona con cualquier agente compatible con [MCP](https://modelcontextprotocol.io): Claude, Codex, Cursor, OpenCode…
 
-## Qué puedes pedirle
+## Pídeselo con tus palabras
 
-- 📖 **Leer:** «Léeme los últimos mensajes de Ana y resúmeme qué me pidió.»
-- ✍️ **Enviar:** «Contéstale que sí, pero muéstrame el borrador antes.»
-- 🔁 **Reactivar clientes:** «Planifica un mensaje para estos clientes que ya me escribieron.»
+> «Busca a Ana y resúmeme qué me pidió.»
+>
+> «Contéstale que sí, pero muéstrame el borrador antes.»
+>
+> «¿Qué chats tengo sin leer?»
+>
+> «Planifica un mensaje para estos clientes que ya me escribieron.»
 
-## Instálalo (2 pasos)
+## Instalación
 
-**1.** Necesitas:
-- Windows con la app de WhatsApp abierta y vinculada (o Edge con WhatsApp Web abierto), y
-- Node.js 18 o superior.
+**Necesitas** Windows 10 u 11, [Node.js 18+](https://nodejs.org), [Git](https://git-scm.com) y la app de WhatsApp abierta y vinculada.
 
-**2.** Agrega esto a la configuración de tu agente:
+**1. Descarga el proyecto**
+
+```powershell
+git clone https://github.com/Morakoku/whatsapp-mcp.git C:\whatsapp-mcp
+```
+
+**2. Conéctalo a tu agente**
+
+En Claude Code:
+
+```powershell
+claude mcp add whatsapp-mcp -- node C:\whatsapp-mcp\mcp-server.js
+```
+
+En Claude Desktop o Cursor, agrega esto a su archivo de configuración:
 
 ```json
-"whatsapp-mcp": {
-  "command": "npx",
-  "args": ["-y", "@morakoku/whatsapp-mcp"]
+{
+  "mcpServers": {
+    "whatsapp-mcp": {
+      "command": "node",
+      "args": ["C:\\whatsapp-mcp\\mcp-server.js"]
+    }
+  }
 }
 ```
 
-Reinicia tu agente y listo: ya tiene las herramientas `wa_*`.
+¿Usas Codex u OpenCode? Mira [dónde va la configuración en cada cliente](docs/REFERENCIA.md#clientes) y usa ese mismo comando.
 
-> ¿Tu agente usa otro formato de configuración (Claude, Codex, Cursor…)? Está todo explicado en [docs/REFERENCIA.md](docs/REFERENCIA.md#clientes).
+**3. Reinicia tu agente y pruébalo**
 
-## Tranquilo: tiene frenos
+Pídele: «Comprueba el estado de WhatsApp y lista mis últimos chats».
 
-- **No envía nada sin permiso**: primero revisas con `dryRun`, y para enviar de verdad se confirma.
-- **Sin spam**: límites por contacto, espera entre mensajes y lista blanca opcional.
-- **Con registro**: cada envío queda anotado en `audit/`.
-- **Campañas solo a quien ya te escribió**: nunca a números nuevos.
+<details>
+<summary><b>Motor Rust: más rápido y con más herramientas (opcional)</b></summary>
 
-## ¿Problemas?
+<br>
 
-Mira [Solución de problemas](docs/REFERENCIA.md#solución-de-problemas) y las [herramientas disponibles](docs/REFERENCIA.md#herramientas).
+Necesitas [Rust](https://rustup.rs). Compílalo:
 
-## ¿Quieres ayudar?
+```powershell
+cd C:\whatsapp-mcp
+cargo build --release --manifest-path rust/Cargo.toml
+```
 
-¡Bienvenido! Lee [CONTRIBUTING.md](CONTRIBUTING.md) o busca una idea en [docs/IDEAS-CONTRIBUCION.md](docs/IDEAS-CONTRIBUCION.md).
+En la configuración de tu agente, cambia el comando por `C:\whatsapp-mcp\rust\target\release\whatsapp-mcp.exe`, sin argumentos. Más detalles en [rust/README.md](rust/README.md).
 
-## Licencia
+</details>
 
-[MIT](LICENSE) © Veyra Soluciones
+<details>
+<summary><b>Actualizar a la última versión</b></summary>
+
+<br>
+
+```powershell
+cd C:\whatsapp-mcp
+git pull
+```
+
+Si usas el motor Rust, cierra tu agente y vuelve a compilarlo. Después, reinicia el agente.
+
+</details>
+
+## Qué puede hacer
+
+| | Node.js | Motor Rust |
+|---|:---:|:---:|
+| Buscar clientes, listar y leer chats | ✅ | ✅ |
+| Enviar mensajes y archivos | ✅ | ✅ |
+| Planificar campañas de reactivación | ✅ | ✅ |
+| Usar WhatsApp Web en segundo plano | ✅ | ✅ |
+| Responder citando, reenviar y borrar desde la app | — | ✅ |
+| Resumir no leídos y exportar chats | — | ✅ |
+| Plantillas, lista de exclusión y envío de campañas | — | ✅ |
+
+Hay dos formas de trabajar:
+
+- **App de escritorio (`wa_*`)**: controla la app de WhatsApp. Ocupa la ventana unos segundos, así que no uses el teclado ni el mouse mientras trabaja.
+- **WhatsApp Web (`waweb_*`)**: trabaja en segundo plano. Requiere además el [CLI `browse`](docs/REFERENCIA.md#requisitos).
+
+[Ver todas las herramientas →](docs/REFERENCIA.md#herramientas)
+
+## Seguridad
+
+- **Primero el borrador.** Un envío se bloquea si no indica `dryRun` (revisar) o `confirm` (enviar de verdad).
+- **Límites contra el spam.** Hay espera entre mensajes y topes por contacto; también puedes limitar a quién se escribe.
+- **Todo queda anotado.** Cada envío se registra en la carpeta `audit/` de tu PC.
+- **Modo sin envíos.** Con `WA_NO_SEND=1` no sale ningún mensaje real.
+
+> [!IMPORTANT]
+> Quien confirma el envío es tu agente. Configúralo para que te pida permiso antes de usar las herramientas de envío. Lo que lea en tus chats también llega al modelo de IA que uses.
+
+Los límites se ajustan en `wa-config.json`: [ver configuración](docs/REFERENCIA.md#configuración).
+
+## Problemas frecuentes
+
+| Qué ves | Qué hacer |
+|---|---|
+| «Ventana de WhatsApp no encontrada» | Abre la app de WhatsApp y vuelve a intentarlo. |
+| No encuentra a un cliente | [Actualiza](#instalación) y busca el nombre como aparece en WhatsApp. |
+| «El buscador no filtró la lista» | Deja libres el teclado y el mouse, y repite la búsqueda. |
+| «CLI browse no encontrado» | Solo hace falta para WhatsApp Web; usa las herramientas `wa_*`. |
+
+¿Sigue fallando? Mira [más soluciones](docs/REFERENCIA.md#solución-de-problemas) o [abre un issue](https://github.com/Morakoku/whatsapp-mcp/issues/new/choose).
+
+## Contribuir
+
+Lee [CONTRIBUTING.md](CONTRIBUTING.md) o elige una [idea pendiente](docs/IDEAS-CONTRIBUCION.md).
+
+---
+
+[MIT](LICENSE) © Veyra Soluciones. Proyecto independiente, sin relación con WhatsApp ni Meta.

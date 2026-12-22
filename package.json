@@ -22,7 +22,7 @@
   },
   "scripts": {
     "start": "node mcp-server.js",
-    "test": "node --test tests/",
+    "test": "node --test",
     "check": "node --check mcp-server.js && node --check lib.js && node --check campaign.js && node --check humanizer.js && node --check i18n.js && node --check wa-toolkit.js"
   },
   "engines": {
