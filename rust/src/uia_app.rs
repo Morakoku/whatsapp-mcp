@@ -1430,14 +1430,20 @@ pub fn chat_row_key(label: &str) -> String {
     strip_trailing_time(label)
 }
 
-/// Filas de chat listas para mostrar: normaliza, exige hora (criterio de fila de
-/// chat), descarta fijados/sistema y deduplica por nombre sin hora.
+/// Filas de chat listas para mostrar: normaliza, exige sello (hora, día o fecha),
+/// descarta fijados/sistema y deduplica por nombre sin hora.
 pub fn chat_row_labels(names: &[String]) -> Vec<String> {
+    let rows: Vec<String> = names.iter().filter(|n| has_row_stamp(n)).cloned().collect();
+    dedup_row_labels(&rows)
+}
+
+/// Normaliza las filas, descarta fijados/sistema y deduplica por nombre sin hora.
+fn dedup_row_labels(names: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for raw in names {
         let label = chat_row_label(raw);
-        if label.is_empty() || is_pinned_row(&label) || !has_time(&label) {
+        if label.is_empty() || is_pinned_row(&label) {
             continue;
         }
         if seen.insert(chat_row_key(&label)) {
@@ -1753,7 +1759,8 @@ struct UiaSearchBox<'a> {
 
 impl SearchBox for UiaSearchBox<'_> {
     fn set(&mut self, text: &str) -> Result<(), String> {
-        self.app.set_text(&self.el, text).map(|_| ())
+        // Tecleo real: con ValuePattern WhatsApp no filtra (ver set_text_keys).
+        self.app.set_text_keys(&self.el, text)
     }
 }
 
@@ -1767,47 +1774,78 @@ pub fn normalize_search_query(q: &str) -> Option<String> {
     }
 }
 
-/// Filas de una búsqueda: primero las que coinciden con la consulta; si
-/// ninguna coincide, todas (mismo criterio que [`pick_search_hits`]).
-pub fn search_hits(rows: &[String], query: &str) -> Vec<String> {
-    let hits: Vec<String> = rows
+/// Filas de chat de una búsqueda. Además de las filas con sello acepta las que
+/// nombran la consulta sin llevarlo: contactos con los que aún no hay chat.
+pub fn search_row_labels(names: &[String], query: &str) -> Vec<String> {
+    let rows: Vec<String> = names
         .iter()
-        .filter(|r| name_matches(r, query))
+        .filter(|n| has_row_stamp(n) || name_matches(&chat_row_label(n), query))
         .cloned()
         .collect();
-    if hits.is_empty() {
-        rows.to_vec()
-    } else {
-        hits
-    }
+    dedup_row_labels(&rows)
 }
 
-/// Busca en un buscador abstraído: escribe la consulta, espera filas y SIEMPRE
-/// deja el buscador limpio (aunque la escritura o la espera fallen).
+/// Filas que coinciden con la consulta (sin acentos ni mayúsculas).
+pub fn search_hits(rows: &[String], query: &str) -> Vec<String> {
+    rows.iter()
+        .filter(|r| name_matches(r, query))
+        .cloned()
+        .collect()
+}
+
+/// Busca en un buscador abstraído: escribe la consulta, espera a que la lista se
+/// filtre y SIEMPRE deja el buscador limpio (aunque la escritura o la espera fallen).
 pub fn run_search<B: SearchBox>(
     search: &mut B,
     query: &str,
+    read_rows: impl FnMut() -> Vec<String>,
+) -> Result<Vec<String>, String> {
+    run_search_timed(search, query, WAIT_MS, 250, read_rows)
+}
+
+/// [`run_search`] con plazos explícitos (las pruebas usan plazos cortos).
+///
+/// La lista está filtrada cuando cambió respecto a la de antes de escribir y se
+/// repite en 3 sondeos seguidos. Si nunca cambia y nada coincide, el filtro no
+/// se aplicó: es un error, no "todos los chats son resultados".
+pub fn run_search_timed<B: SearchBox>(
+    search: &mut B,
+    query: &str,
+    timeout_ms: u64,
+    interval_ms: u64,
     mut read_rows: impl FnMut() -> Vec<String>,
 ) -> Result<Vec<String>, String> {
     let q = normalize_search_query(query)
         .ok_or_else(|| "Falta el texto a buscar en los chats.".to_string())?;
+    let before = search_row_labels(&read_rows(), &q);
     let typed = search.set(&q);
     let mut last: Vec<String> = Vec::new();
-    let settled = if typed.is_ok() {
-        wait_until(WAIT_MS, 250, || {
-            last = chat_row_labels(&read_rows());
-            if last.is_empty() {
-                None
+    if typed.is_ok() {
+        let mut repeats = 0;
+        let _ = wait_until(timeout_ms, interval_ms, || {
+            let rows = search_row_labels(&read_rows(), &q);
+            if rows == last {
+                repeats += 1;
             } else {
-                Some(last.clone())
+                repeats = 0;
+                last = rows;
             }
-        })
-    } else {
-        None
-    };
+            // Una lista vacía puede ser solo la carga: se agota el plazo.
+            (repeats >= 2 && !last.is_empty() && last != before).then_some(())
+        });
+    }
     let _ = search.set(""); // limpieza: el buscador nunca queda con la consulta
     typed?;
-    Ok(search_hits(&settled.unwrap_or(last), &q))
+    let hits = search_hits(&last, &q);
+    if !hits.is_empty() {
+        return Ok(hits);
+    }
+    if last == before {
+        return Err(format!("El buscador no filtró la lista para '{q}'."));
+    }
+    // Lista filtrada sin el texto a la vista: p. ej. se buscó el número de un
+    // contacto guardado y la fila solo muestra su nombre.
+    Ok(last)
 }
 
 /// ¿El nombre de la burbuja parece media (imagen, vídeo, audio, documento…)?
@@ -2130,18 +2168,103 @@ mod tests {
         assert_eq!(normalize_search_query(""), None);
     }
 
+    /// Ejecuta una búsqueda con lecturas sucesivas de la lista (la primera es la
+    /// de antes de escribir; la última se repite).
+    fn search_with(
+        search: &mut FakeSearchBox,
+        query: &str,
+        reads: &[&[&str]],
+    ) -> Result<Vec<String>, String> {
+        let mut i = 0;
+        run_search_timed(search, query, 60, 1, || {
+            let rows = reads[i.min(reads.len() - 1)];
+            i += 1;
+            rows.iter().map(|s| s.to_string()).collect()
+        })
+    }
+
+    fn fake_box() -> FakeSearchBox {
+        FakeSearchBox {
+            log: Vec::new(),
+            fail_first: false,
+        }
+    }
+
+    #[test]
+    fn busqueda_encuentra_clientes_de_dias_anteriores() {
+        let antes: &[&str] = &["Beto 10:05", "Carla 9:00"];
+        for fila in [
+            "Nativa Friday hola",
+            "Nativa Ayer hola",
+            "Nativa 12/12/2026 hola",
+        ] {
+            let got = search_with(&mut fake_box(), "nativa", &[antes, &[fila]]).unwrap();
+            assert_eq!(got, vec![fila.to_string()]);
+        }
+        assert_eq!(
+            chat_row_labels(&["Nativa Friday hola".to_string()]),
+            vec!["Nativa Friday hola".to_string()],
+            "la lista de chats también los muestra"
+        );
+    }
+
+    #[test]
+    fn busqueda_espera_a_que_la_lista_se_filtre() {
+        // Las primeras lecturas aún traen la lista sin filtrar.
+        let antes: &[&str] = &["Beto 10:05", "Ana Ruiz 9:00"];
+        let filtrada: &[&str] = &["Ana Ruiz 9:00", "Ana Gómez Friday"];
+        let got = search_with(
+            &mut fake_box(),
+            "ana",
+            &[antes, antes, antes, antes, antes, filtrada],
+        )
+        .unwrap();
+        assert_eq!(got, filtrada);
+    }
+
+    #[test]
+    fn busqueda_sin_filtrar_no_devuelve_otros_clientes() {
+        let antes: &[&str] = &["Beto 10:05", "Carla 9:00"];
+        let mut search = fake_box();
+        let err = search_with(&mut search, "Ana", &[antes]).unwrap_err();
+        assert!(err.contains("no filtró"), "{err}");
+        assert_eq!(search.log, vec!["Ana".to_string(), String::new()]);
+        // Lista vacía tras filtrar: de verdad no hay resultados.
+        assert!(search_with(&mut fake_box(), "Ana", &[antes, &[]])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn busqueda_por_numero_y_contactos_sin_chat() {
+        let antes: &[&str] = &["Beto 10:05"];
+        // Contacto guardado: la fila muestra el nombre, no el número buscado.
+        let got = search_with(&mut fake_box(), "3001112233", &[antes, &["Ana Ayer hola"]]).unwrap();
+        assert_eq!(got, vec!["Ana Ayer hola".to_string()]);
+        // Contacto sin conversación: la fila no lleva hora ni fecha.
+        let got = search_with(
+            &mut fake_box(),
+            "jose",
+            &[antes, &["Contacts", "José Pérez"]],
+        );
+        assert_eq!(got.unwrap(), vec!["José Pérez".to_string()]);
+    }
+
     #[test]
     fn busqueda_limpia_el_buscador_siempre() {
-        let rows = vec![
-            "Ana 4:15 PM".to_string(),
-            "Beto 10:05".to_string(),
-            "sin hora".to_string(),
-        ];
         let mut search = FakeSearchBox {
             log: Vec::new(),
             fail_first: false,
         };
-        let got = run_search(&mut search, "  Ana  ", || rows.clone()).unwrap();
+        let got = search_with(
+            &mut search,
+            "  Ana  ",
+            &[
+                &["Beto 10:05", "Ana 4:15 PM", "sin hora"],
+                &["Ana 4:15 PM", "sin hora"],
+            ],
+        )
+        .unwrap();
         assert_eq!(got, vec!["Ana 4:15 PM".to_string()]);
         assert_eq!(search.log, vec!["Ana".to_string(), String::new()]);
     }
@@ -2176,7 +2299,7 @@ mod tests {
             "sin hora".to_string(),
         ];
         assert_eq!(search_hits(&rows, "ana"), vec!["Ana 5:00".to_string()]);
-        assert_eq!(search_hits(&rows, "zzz"), rows);
+        assert!(search_hits(&rows, "zzz").is_empty());
         assert!(search_hits(&[], "x").is_empty());
     }
 

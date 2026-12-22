@@ -251,24 +251,29 @@ if (!(await search.isVisible().catch(() => false))) {
 await search.waitFor({ timeout: 30000 });
 await search.fill(to);
 await page.evaluate(() => new Promise(r => setTimeout(r, 700)));
-const found = await page.evaluate((to) => {
-  const norm = (s) => (s || '').replace(/\\s/g, '').toLowerCase();
-  const t = norm(to);
-  const row = [...document.querySelectorAll('[role="row"]')].find(r => norm(r.innerText).includes(t));
-  if (!row) return false;
-  row.setAttribute('data-wa-target', '1');
-  return true;
-}, to);
+// Sin acentos, espacios ni mayúsculas: "Jose Perez" encuentra a "José Pérez".
+const __norm = (s) => (s || '').normalize('NFD').replace(/[\\u0300-\\u036f\\s]/g, '').toLowerCase();
+const __target = __norm(to.replace(/^@/, ''));
+let found = false;
+for (let i = 0; i < 16 && !found; i++) {
+  if (i) await page.evaluate(() => new Promise(r => setTimeout(r, 500)));
+  found = await page.evaluate((t) => {
+    const norm = (s) => (s || '').normalize('NFD').replace(/[\\u0300-\\u036f\\s]/g, '').toLowerCase();
+    const row = [...document.querySelectorAll('[role="row"]')].find(r => norm(r.innerText).includes(t));
+    if (!row) return false;
+    row.setAttribute('data-wa-target', '1');
+    return true;
+  }, __target);
+}
 if (!found) throw new Error('No se encontró el chat de ' + to + ' en los resultados');
 await page.locator('[data-wa-target="1"]').click();
 await page.evaluate(() => { const e = document.querySelector('[data-wa-target="1"]'); if (e) e.removeAttribute('data-wa-target'); });
 const box = page.locator('footer [contenteditable="true"], footer [role="textbox"]').first();
 await box.waitFor({ timeout: 20000 });
 const label = await box.getAttribute('aria-label') || '';
-const token = to.replace(/^@/, '').replace(/\\s/g, '');
-const labelNorm = label.replace(/\\s/g, '');
-const digitsTok = token.replace(/\\D/g, '');
-const ok = labelNorm.toLowerCase().includes(token.toLowerCase()) || (digitsTok.length >= 6 && labelNorm.replace(/\\D/g, '').includes(digitsTok));
+const labelNorm = __norm(label);
+const digitsTok = __target.replace(/\\D/g, '');
+const ok = labelNorm.includes(__target) || (digitsTok.length >= 6 && labelNorm.replace(/\\D/g, '').includes(digitsTok));
 if (!ok) throw new Error('El chat abierto no parece ser ' + to + ' (caja: ' + label + ')');
 `;
 

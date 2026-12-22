@@ -6,6 +6,8 @@
 - Contratos explícitos estilo Rattle en el núcleo puro del motor Rust: cada función crítica (límites/cooldown/cupo diario en `campaign.rs`, allowlist/idempotencia/cursores en `dispatch.rs`, `clamp_int`/`mask_contact`/`truncate` en `util.rs`, percentiles, copy y estado fail-closed) documenta `Requires`/`Ensures` y los hace cumplir con `debug_assert!` bajo `cargo test`. Sin adoptar Rattle como motor: sigue siendo Rust.
 
 ### Corregido
+- Búsqueda de clientes (`wa_search_chats`, `wa_contact_lookup`, `wa_list_chats` y `selectchat`): la corrección de la apertura de chat no se había aplicado aquí. Ahora escribe con teclas reales, espera a que la lista se filtre, incluye chats de días anteriores y contactos sin conversación, y ya no devuelve otros clientes cuando el filtro no se aplicó.
+- Navegador (`waweb_*`): el chat se localiza sin distinguir acentos y se esperan los resultados hasta ~8 s en lugar de mirar una sola vez.
 - Apertura de chat por buscador (`wa.ps1` y UIA nativa): tres defectos encadenados. (1) El sondeo de "lista estable" corría en un scriptblock de `Wait-Until` cuyo scope se reinicia en cada sondeo, así que el contador de estabilidad nunca avanzaba y siempre daba timeout. (2) Solo se aceptaban filas con hora (`10:30 AM`); los chats de días anteriores muestran `Yesterday`, un día de semana o la fecha y quedaban fuera para siempre. (3) El texto del buscador se ponía con `ValuePattern.SetValue`: el valor se leía de vuelta pero WhatsApp no filtra sin eventos de teclado. Ahora: bucle de sondeo normal, sello de fila = hora|día|fecha, y tecleo real con foco + Ctrl+A + Supr + texto.
 
 ## [0.1.1] - 2026-12-17

@@ -347,6 +347,21 @@ function Set-ElementText($el, $value) {
   return 'keys'
 }
 
+# Escribe en un buscador SOLO con teclas reales: con ValuePattern.SetValue el texto
+# se ve en la caja, pero WhatsApp no filtra la lista sin eventos de teclado.
+function Set-SearchText($el, [string]$value) {
+  Invoke-RateLimit
+  $el.SetFocus()
+  Start-Sleep -Milliseconds 250
+  [System.Windows.Forms.SendKeys]::SendWait('^a')
+  [System.Windows.Forms.SendKeys]::SendWait('{DEL}')
+  $clean = ($value -replace '\s+', ' ').Trim()
+  if (-not $clean) { return }
+  Start-Sleep -Milliseconds 300
+  $escaped = [regex]::Replace($clean, '[+^%~()\[\]{}]', { param($m) '{' + $m.Value + '}' })
+  [System.Windows.Forms.SendKeys]::SendWait($escaped)
+}
+
 function Click-Element($el) {
   Invoke-RateLimit
   $ip = $null
@@ -1039,12 +1054,34 @@ switch ($Command) {
     if (-not $To) { throw 'Falta -To (texto a buscar).' }
     $search = Get-SearchEdit $script:WaWin
     if (-not $search) { throw 'No se encontró el buscador de chats.' }
-    $search.SetFocus()
-    Start-Sleep -Milliseconds 300
-    Set-ElementText $search $To | Out-Null
-    Start-Sleep -Milliseconds 1800
-    Get-ChatRows $script:WaWin | ForEach-Object { Write-Output $_ }
-    Set-ElementText $search '' | Out-Null
+    $before = @(Get-ChatRows $script:WaWin) -join '||'
+    $rows = @()
+    $snap = ''
+    try {
+      Set-SearchText $search $To
+      # Filtrada = distinta de la lista previa y repetida en 3 sondeos seguidos.
+      # Bucle normal, no Wait-Until: su scriptblock reinicia las variables.
+      $repeats = 0
+      $deadline = (Get-Date).AddMilliseconds(8000)
+      while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+        $rows = @(Get-ChatRows $script:WaWin)
+        $now = $rows -join '||'
+        if ($now -eq $snap) { $repeats++ } else { $repeats = 0; $snap = $now }
+        if ($repeats -ge 2 -and $snap -and $snap -ne $before) { break }
+      }
+    } finally {
+      try { Set-SearchText $search '' } catch { }
+    }
+    $hits = @($rows | Where-Object { Test-NameMatch $_ $To })
+    if ($hits.Count -gt 0) {
+      $hits | ForEach-Object { Write-Output $_ }
+    } elseif ($snap -eq $before) {
+      throw "El buscador no filtró la lista para '$To'."
+    } else {
+      # Filtrada sin el texto a la vista (p. ej. el número de un contacto guardado).
+      $rows | ForEach-Object { Write-Output $_ }
+    }
   }
   'status' {
     $p = Get-Process -Id $script:WaWin.Current.ProcessId -ErrorAction SilentlyContinue
@@ -1781,11 +1818,9 @@ switch ($Command) {
       if (-not $row) {
         $search = Get-SearchEdit $w
         if ($search) {
-          $search.SetFocus()
-          Start-Sleep -Milliseconds 250
-          Set-ElementText $search $To | Out-Null
+          Set-SearchText $search $To
           $row = Wait-Until -TimeoutMs 5000 $findRow
-          Set-ElementText $search '' | Out-Null
+          Set-SearchText $search ''
           Start-Sleep -Milliseconds 400
         }
       }
