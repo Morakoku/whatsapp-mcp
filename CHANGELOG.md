@@ -6,9 +6,13 @@
 - Contratos explícitos estilo Rattle en el núcleo puro del motor Rust: cada función crítica (límites/cooldown/cupo diario en `campaign.rs`, allowlist/idempotencia/cursores en `dispatch.rs`, `clamp_int`/`mask_contact`/`truncate` en `util.rs`, percentiles, copy y estado fail-closed) documenta `Requires`/`Ensures` y los hace cumplir con `debug_assert!` bajo `cargo test`. Sin adoptar Rattle como motor: sigue siendo Rust.
 
 ### Cambiado
+- **Nombre exacto para abrir un chat** (app, navegador y `wa.ps1`): "Ana" ya no abre "Mariana" ni "Ana Ruiz". Si no hay coincidencia, el error lista los parecidos. `wa_search_chats` sigue buscando por partes del nombre.
 - `wa_forward` exige ahora `dryRun:true` o `confirm:true`, como el resto de envíos, y admite `idempotencyKey`. Ya no usa PowerShell de respaldo (`wa.ps1 forward` queda retirado).
 
 ### Corregido
+- Los mensajes podían llegar a otra persona: la fila se elegía también por el texto del último mensaje, y tras abrir el chat se aceptaba un nombre parecido o el del chat anterior. Ahora se compara solo el título y se espera a que la caja o la cabecera nombren al destinatario.
+- Dos operaciones simultáneas podían cambiar de chat a mitad de un envío. WhatsApp se usa ahora de una en una por canal; en el motor Rust, también entre varios agentes abiertos a la vez. Una petición cancelada mientras espera ya no se ejecuta.
+- Con `wa-config.json` dañado (o con tipos equivocados en sus reglas) se perdían la lista blanca y los límites sin avisar. Ahora se bloquean los envíos reales. Lo mismo con `wa-optout.json` en el motor Rust.
 - `wa_forward` podía reenviar a otra persona: elegía la primera fila del diálogo sin comprobarla. Ahora solo mira el diálogo de reenvío, exige una única coincidencia exacta con el destino, la comprueba de nuevo tras seleccionarla y, si hay duda, no envía.
 - `wa_forward` se saltaba las reglas de envío: ahora respeta `WA_NO_SEND`, opt-out, lista blanca, cooldown, límite diario y horario de silencio **del destinatario**. `privacyMode` también enmascara el destino en la auditoría.
 - Búsqueda de clientes (`wa_search_chats`, `wa_contact_lookup`, `wa_list_chats` y `selectchat`): la corrección de la apertura de chat no se había aplicado aquí. Ahora escribe con teclas reales, espera a que la lista se filtre, incluye chats de días anteriores y contactos sin conversación, y ya no devuelve otros clientes cuando el filtro no se aplicó.

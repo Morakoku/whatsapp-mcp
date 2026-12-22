@@ -323,6 +323,55 @@ function Test-NameMatch([string]$Haystack, [string]$Needle) {
   return $false
 }
 
+# Palabras de un nombre, sin acentos, mayúsculas ni signos (conserva otros alfabetos).
+function Get-NameWords([string]$s) {
+  if (-not $s) { return '' }
+  $d = $s.ToLowerInvariant().Normalize([System.Text.NormalizationForm]::FormD)
+  $d = [regex]::Replace($d, '\p{M}', '')
+  return [regex]::Replace($d, '[^\p{L}\p{N}]+', ' ').Trim()
+}
+
+# ¿$Name es exactamente $Target? A diferencia de Test-NameMatch, "Ana" no es "Mariana" ni
+# "Ana Ruiz". Misma semántica que same_recipient (Rust) y sameRecipient (lib.js).
+function Test-SameRecipient([string]$Name, [string]$Target) {
+  $t = $Target.Trim().TrimStart('@')
+  $a = Get-NameWords $Name
+  $b = Get-NameWords $t
+  # Ordinal: la comparación cultural de Windows ignora los emojis.
+  if (-not $a -or -not $b) { return ($t.Length -gt 0 -and [string]::Equals($Name.Trim(), $t, [System.StringComparison]::Ordinal)) }
+  if ([string]::Equals($a, $b, [System.StringComparison]::Ordinal)) { return $true }
+  $x = $a.Replace(' ', '')
+  $y = $b.Replace(' ', '')
+  if ($x -notmatch '^[0-9]{8,}$' -or $y -notmatch '^[0-9]{8,}$') { return $false }
+  return ($x.EndsWith($y, [System.StringComparison]::Ordinal) -or $y.EndsWith($x, [System.StringComparison]::Ordinal))
+}
+
+# ¿La fila de la lista es el chat de $Target? Compara lo que hay antes del sello (hora,
+# día o fecha) o la fila entera; nunca el último mensaje, que va detrás del sello.
+function Test-ChatRow([string]$Row, [string]$Target) {
+  $stamp = '^(\d{1,2}:\d{2}.*|\d{1,2}/\d{1,2}/\d{2,4}|today|yesterday|hoy|ayer|lunes|martes|miércoles|miercoles|jueves|viernes|sábado|sabado|domingo|monday|tuesday|wednesday|thursday|friday|saturday|sunday)[,.]?$'
+  $n = ($Row -replace '\s+', ' ').Trim()
+  $n = $n -replace '^(Ver estado|View status) ', ''
+  $n = $n -replace '^\d+ (mensajes? no leídos?|mensajes? sin leer|unread messages?) ', ''
+  $words = @($n -split ' ')
+  for ($k = 1; $k -le $words.Count; $k++) {
+    if ($k -lt $words.Count -and $words[$k] -notmatch $stamp) { continue }
+    if (Test-SameRecipient ($words[0..($k - 1)] -join ' ') $Target) { return $true }
+  }
+  return $false
+}
+
+# ¿El chat abierto es el de $contact? Hace falta que lo nombren la caja o la cabecera.
+function Test-OpenChat($win, $contact) {
+  $edit = Get-MessageEdit $win
+  if (-not $edit) { return $false }
+  $label = ''
+  try { $label = $edit.Current.Name } catch { }
+  $rest = $label -replace '^(Type a message|Escribir un mensaje|Escribe un mensaje)\s*((to|a|para)\s+)?', ''
+  if (Test-SameRecipient $rest $contact) { return $true }
+  return ((Test-ChatHeader $win $contact).State -eq 'ok')
+}
+
 function Set-ElementText($el, $value) {
   $vp = $null
   if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
@@ -466,7 +515,7 @@ function Test-ChatHeader($win, $contact) {
   $names = @(Get-HeaderNames $win)
   if ($names.Count -eq 0) { return [pscustomobject]@{ State = 'unknown'; Names = @() } }
   foreach ($n in $names) {
-    if (Test-NameMatch $n $contact) { return [pscustomobject]@{ State = 'ok'; Names = $names } }
+    if (Test-SameRecipient $n $contact) { return [pscustomobject]@{ State = 'ok'; Names = $names } }
   }
   return [pscustomobject]@{ State = 'mismatch'; Names = $names }
 }
@@ -685,6 +734,8 @@ function Open-Chat($win, $contact) {
           $nm = $null
           try { $nm = $r.Current.Name } catch { }
           if (-not $nm) { continue }
+          # Desde aquí el buscador repite chats por sus mensajes.
+          if ($nm -match '^\s*(Messages|Mensajes)\s*$') { break }
           if ($nm -notmatch $rowStamp) { continue }
           $chatNames += ($nm -replace '\s+', ' ')
         }
@@ -692,13 +743,13 @@ function Open-Chat($win, $contact) {
         if ($snap -eq $lastSnap -and $snap) { $stable++ } else { $stable = 0; $lastSnap = $snap }
         if ($stable -ge 2) {
           for ($i = 0; $i -lt $chatNames.Count; $i++) {
-            if (Test-NameMatch $chatNames[$i] $contact) { $foundIdx = $i; $settled = $true; break }
+            if (Test-ChatRow $chatNames[$i] $contact) { $foundIdx = $i; $settled = $true; break }
           }
           if ($settled) { break }
         }
         Start-Sleep -Milliseconds 250
       }
-      if (-not $settled) { throw "El buscador no mostró '$contact' en una lista estable." }
+      if (-not $settled) { throw "No se encontró el chat '$contact' con ese nombre exacto. Usa el nombre completo." }
       # DOWN selecciona la primera fila: bajar (idx+1) veces hasta la fila exacta y abrir.
       for ($k = 0; $k -le $foundIdx; $k++) {
         [System.Windows.Forms.SendKeys]::SendWait('{DOWN}')
@@ -708,23 +759,11 @@ function Open-Chat($win, $contact) {
       # Esperar la caja de mensaje del chat
       $edit = Wait-Until -TimeoutMs 8000 { Get-MessageEdit $win }
       if (-not $edit) { throw 'No se abrió la caja de mensaje del chat.' }
-      Start-Sleep -Milliseconds 400
-      # Verificación 1: la caja de mensaje (si nombra al contacto)
-      $boxState = 'unknown'
-      $label = ''
-      try { $label = $edit.Current.Name } catch { }
-      if ($label) {
-        $rest = $label -replace '^(Type a message|Escribir un mensaje)', ''
-        $rest = ($rest -replace '(?i)^\s*(to|a|para)\s+', '').Trim()
-        if ($rest) {
-          if (Test-NameMatch $rest $contact) { $boxState = 'ok' } else { $boxState = 'mismatch' }
-        }
-      }
-      # Verificación 2: encabezado del chat
-      $hdr = Test-ChatHeader $win $contact
-      if ($boxState -eq 'mismatch' -or $hdr.State -eq 'mismatch') {
-        $hdrNames = ($hdr.Names -join ' | ')
-        throw "El chat abierto no parece ser '$contact' (caja: '$label'; header: '$hdrNames')."
+      # Tras abrir puede verse aún el chat anterior: esperar a que sea el pedido.
+      if (-not (Wait-Until -TimeoutMs 8000 { Test-OpenChat $win $contact })) {
+        $label = ''
+        try { $label = (Get-MessageEdit $win).Current.Name } catch { }
+        throw "El chat abierto no parece ser '$contact' (caja: '$label')."
       }
       return
     } catch {
@@ -1755,7 +1794,7 @@ switch ($Command) {
               $rr = $r.Current.BoundingRectangle
               if ($rr.Width -le 0) { continue }
               if (-not $list -and $rr.X -gt 450) { continue }
-              if (Test-NameMatch $r.Current.Name $To) { return $r }
+              if (Test-ChatRow $r.Current.Name $To) { return $r }
             } catch { }
           }
         }

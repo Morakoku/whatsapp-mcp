@@ -132,6 +132,8 @@ Los límites se ajustan en `wa-config.json`: [ver configuración](docs/REFERENCI
 |---|---|
 | «Ventana de WhatsApp no encontrada» | Abre la app de WhatsApp y vuelve a intentarlo. |
 | No encuentra a un cliente | [Actualiza](#instalación) y busca el nombre como aparece en WhatsApp. |
+| «No se encontró el chat… con ese nombre exacto» | Usa el nombre completo: «Ana» no abre «Ana Ruiz». |
+| «No se envía nada: wa-config.json ilegible» | Corrige ese archivo y reinicia tu agente. |
 | «El buscador no filtró la lista» | Deja libres el teclado y el mouse, y repite la búsqueda. |
 | «CLI browse no encontrado» | Solo hace falta para WhatsApp Web; usa las herramientas `wa_*`. |
 

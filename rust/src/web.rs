@@ -333,6 +333,19 @@ pub fn js_pick() -> &'static str {
     "const __pick = (es, en) => new RegExp(es + '|' + en, 'i');"
 }
 
+/// Copia literal de `sameRecipient` de lib.js (lo comprueba tests/recipients.test.js):
+/// se ejecuta dentro de la página de WhatsApp Web.
+const SAME_RECIPIENT_JS: &str = r#"function sameRecipient(name, target) {
+  const words = (s) => String(s || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const t = String(target || '').trim().replace(/^@+/, '');
+  const a = words(name), b = words(t);
+  if (!a || !b) return t !== '' && String(name || '').trim() === t;
+  if (a === b) return true;
+  const x = a.replace(/ /g, ''), y = b.replace(/ /g, '');
+  const phone = /^[0-9]{8,}$/;
+  return phone.test(x) && phone.test(y) && (x.endsWith(y) || y.endsWith(x));
+}"#;
+
 /// Abre el chat `to` y verifica que el destinatario sea el correcto.
 pub fn js_open_chat(to: &str) -> String {
     let tpl = r#"
@@ -348,34 +361,48 @@ if (!(await search.isVisible().catch(() => false))) {
   search = page.locator('input[aria-label*="Buscar"], input[aria-label*="Search"]').first();
 }
 await search.waitFor({ timeout: 30000 });
-await search.fill(to);
+await search.fill(to.replace(/^@/, ''));
 await page.evaluate(() => new Promise(r => setTimeout(r, 700)));
-// Sin acentos, espacios ni mayúsculas: "Jose Perez" encuentra a "José Pérez".
-const __norm = (s) => (s || '').normalize('NFD').replace(/[\u0300-\u036f\s]/g, '').toLowerCase();
-const __target = __norm(to.replace(/^@/, ''));
-let found = false;
-for (let i = 0; i < 16 && !found; i++) {
+// Solo vale el nombre exacto: abrir "Mariana" al pedir "Ana" enviaría a otra persona.
+const __same = __SAME__;
+let __found = { ok: false, vistos: [] };
+for (let i = 0; i < 16 && !__found.ok; i++) {
   if (i) await page.evaluate(() => new Promise(r => setTimeout(r, 500)));
-  found = await page.evaluate((t) => {
-    const norm = (s) => (s || '').normalize('NFD').replace(/[\u0300-\u036f\s]/g, '').toLowerCase();
-    const row = [...document.querySelectorAll('[role="row"]')].find(r => norm(r.innerText).includes(t));
-    if (!row) return false;
-    row.setAttribute('data-wa-target', '1');
-    return true;
-  }, __target);
+  __found = await page.evaluate((t) => {
+    const same = __SAME__;
+    const titles = (r) => [(r.querySelector('span[title]') || {}).title, (r.innerText || '').trim().split('\n')[0]].filter(Boolean);
+    const rows = [...document.querySelectorAll('[role="row"]')];
+    const row = rows.find(r => titles(r).some(n => same(n, t)));
+    if (row) row.setAttribute('data-wa-target', '1');
+    return { ok: !!row, vistos: rows.slice(0, 5).map(r => titles(r)[0]).filter(Boolean) };
+  }, to);
 }
-if (!found) throw new Error('No se encontró el chat de ' + to + ' en los resultados');
+if (!__found.ok) throw new Error('No se encontró el chat de ' + to + ' con ese nombre exacto. Aparecen: ' + (__found.vistos.join(', ') || 'ninguno') + '. Usa el nombre completo.');
 await page.locator('[data-wa-target="1"]').click();
 await page.evaluate(() => { const e = document.querySelector('[data-wa-target="1"]'); if (e) e.removeAttribute('data-wa-target'); });
 const box = page.locator('footer [contenteditable="true"], footer [role="textbox"]').first();
 await box.waitFor({ timeout: 20000 });
-const label = await box.getAttribute('aria-label') || '';
-const labelNorm = __norm(label);
-const digitsTok = __target.replace(/\D/g, '');
-const ok = labelNorm.includes(__target) || (digitsTok.length >= 6 && labelNorm.replace(/\D/g, '').includes(digitsTok));
+// Tras el clic puede verse aún el chat anterior: se espera a que la caja o la cabecera
+// nombren al destinatario, y si no lo hacen no se sigue.
+let label = '';
+let ok = false;
+for (let i = 0; i < 20 && !ok; i++) {
+  if (i) await page.evaluate(() => new Promise(r => setTimeout(r, 400)));
+  label = await box.getAttribute('aria-label') || '';
+  const header = await page.evaluate(() => {
+    const h = document.querySelector('#main header');
+    if (!h) return [];
+    return [...[...h.querySelectorAll('span[title]')].map(e => e.title), (h.innerText || '').trim().split('\n')[0]];
+  });
+  const named = label.replace(/^(type a message|escrib(e|ir) un mensaje)\s*((to|a|para)\s+)?/i, '');
+  ok = [named, ...header].some(n => __same(n, to));
+}
 if (!ok) throw new Error('El chat abierto no parece ser ' + to + ' (caja: ' + label + ')');
 "#;
-    render_template(tpl, &[("TO", js_str(to))])
+    render_template(
+        tpl,
+        &[("TO", js_str(to)), ("SAME", SAME_RECIPIENT_JS.to_string())],
+    )
 }
 
 /// Busca `query` dentro del chat con el buscador interno y devuelve las coincidencias.

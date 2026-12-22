@@ -33,6 +33,11 @@ pub struct Ctx {
     pub reg: Registry,
     /// Serializa los envíos: comprobación de límites → ejecución → registro.
     pub send_lock: Mutex<()>,
+    /// Una sola operación a la vez sobre la app: otra podría cambiar de chat a mitad
+    /// de un envío.
+    pub app_lock: Mutex<()>,
+    /// Lo mismo para la pestaña de WhatsApp Web.
+    pub web_lock: Mutex<()>,
     /// Peticiones canceladas por el cliente (para no responder).
     pub cancelled: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Acota cuántas peticiones corren a la vez (cada una puede lanzar subprocesos).
@@ -146,6 +151,8 @@ impl Ctx {
             state_error: err,
             reg,
             send_lock: Mutex::new(()),
+            app_lock: Mutex::new(()),
+            web_lock: Mutex::new(()),
             cancelled: Arc::new(Mutex::new(std::collections::HashSet::new())),
             sem: Semaphore::new(4),
             data_dir,
@@ -249,7 +256,16 @@ fn check_policy(ctx: &Ctx, to: &str) -> Result<(), String> {
     if let Some(e) = &ctx.state_error {
         return Err(format!("Estado de límites ilegible ({e}). Repara o borra audit/wa-state.json conscientemente antes de enviar."));
     }
-    if assistant::is_opted_out(&ctx.data_dir.join("wa-optout.json"), to) {
+    if let Some(e) = &ctx.cfg.problem {
+        return Err(format!(
+            "No se envía nada: {e}. Sin leerlo no se sabe a quién está permitido escribir. Repáralo y reinicia el servidor MCP."
+        ));
+    }
+    if assistant::is_opted_out(&ctx.data_dir.join("wa-optout.json"), to).map_err(|e| {
+        format!(
+            "No se envía nada: {e}. Repáralo para no escribir a quien pidió no recibir mensajes."
+        )
+    })? {
         return Err(format!(
             "El contacto {to} está en la lista de opt-out: no se le envían mensajes (revisa wa_optout_list)."
         ));
@@ -494,12 +510,60 @@ fn audit(ctx: &Ctx, entry: Value) {
 
 // --- Ejecutores ---
 
+/// Cuánto se espera a que otro proceso de whatsapp-mcp termine con WhatsApp.
+const UI_BUSY_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Ejecuta `f` con uso exclusivo de un canal. El `Mutex` ordena las peticiones de este
+/// proceso; el archivo bloqueado, las de otros (dos agentes abiertos a la vez). El
+/// sistema libera el archivo aunque el proceso muera.
+fn exclusive<T>(
+    ctx: &Ctx,
+    lock: &Mutex<()>,
+    file: &str,
+    key: &str,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _turn = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = std::fs::create_dir_all(&ctx.data_dir);
+    let path = ctx.data_dir.join(file);
+    let shared = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("No se pudo escribir {}: {e}", path.display()))?;
+    let deadline = std::time::Instant::now() + UI_BUSY_TIMEOUT;
+    while let Err(e) = shared.try_lock() {
+        if let std::fs::TryLockError::Error(e) = e {
+            return Err(format!("No se pudo reservar WhatsApp: {e}"));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("Timeout: otro agente está usando WhatsApp.".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Pudo cancelarse mientras esperaba su turno: que no envíe a destiempo.
+    let is_cancelled = ctx
+        .cancelled
+        .lock()
+        .map(|set| set.contains(key))
+        .unwrap_or(false);
+    if is_cancelled {
+        return Err("Petición cancelada antes de ejecutarse.".to_string());
+    }
+    f()
+}
+
 fn run_wa(ctx: &Ctx, args: &[&str], key: &str) -> Result<String, String> {
-    (ctx.runner_wa)(args, key)
+    exclusive(ctx, &ctx.app_lock, "wa-app.lock", key, || {
+        (ctx.runner_wa)(args, key)
+    })
 }
 
 fn run_uia(ctx: &Ctx, args: &[&str], key: &str) -> Result<String, String> {
-    (ctx.runner_uia)(args, key)
+    exclusive(ctx, &ctx.app_lock, "wa-app.lock", key, || {
+        (ctx.runner_uia)(args, key)
+    })
 }
 
 /// Operación de UI Automation nativa: open/read/send sobre la app de WhatsApp.
@@ -641,6 +705,12 @@ fn ensure_tab(ctx: &Ctx, key: &str) -> Result<(), String> {
 }
 
 fn run_web(ctx: &Ctx, script: &str, key: &str) -> Result<String, String> {
+    exclusive(ctx, &ctx.web_lock, "wa-web.lock", key, || {
+        run_web_script(ctx, script, key)
+    })
+}
+
+fn run_web_script(ctx: &Ctx, script: &str, key: &str) -> Result<String, String> {
     ensure_tab(ctx, key)?;
     if script.len() > 16000 {
         // Límite de línea de comandos de Windows: el script grande va por stdin.
@@ -1211,7 +1281,11 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 }
             }
             let mut st = campaign::load_state(&ctx.data_dir.join("campaign-state.json"));
-            for c in assistant::load_optout(&ctx.data_dir.join("wa-optout.json")) {
+            let optout = match assistant::load_optout(&ctx.data_dir.join("wa-optout.json")) {
+                Ok(list) => list,
+                Err(e) => return ToolOut::err(e),
+            };
+            for c in optout {
                 if !st.opt_out.iter().any(|x| assistant::same_contact(x, &c)) {
                     st.opt_out.push(c);
                 }
@@ -1321,7 +1395,11 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 };
                 ToolOut::ok(format!(
                     "{body}\n--- \nopt-out: {}",
-                    if opted { "sí (no contactar)" } else { "no" }
+                    match opted {
+                        Ok(true) => "sí (no contactar)".to_string(),
+                        Ok(false) => "no".to_string(),
+                        Err(e) => format!("desconocido, no contactar ({e})"),
+                    }
                 ))
             }
             Err(e) => ToolOut::err(e),
@@ -1334,7 +1412,10 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
             }
         }
         "wa_optout_list" => {
-            let list = assistant::load_optout(&ctx.data_dir.join("wa-optout.json"));
+            let list = match assistant::load_optout(&ctx.data_dir.join("wa-optout.json")) {
+                Ok(list) => list,
+                Err(e) => return ToolOut::err(e),
+            };
             let v = json!({ "total": list.len(), "contacts": list });
             ToolOut::ok(serde_json::to_string_pretty(&v).unwrap_or_default())
         }
@@ -1584,7 +1665,9 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 )),
             }
         }
-        "waweb_open" => match ensure_tab(ctx, key) {
+        "waweb_open" => match exclusive(ctx, &ctx.web_lock, "wa-web.lock", key, || {
+            ensure_tab(ctx, key)
+        }) {
             Ok(_) => ToolOut::ok("Pestaña de WhatsApp Web lista."),
             Err(e) => ToolOut::err(e),
         },
@@ -1855,6 +1938,8 @@ mod tests {
             state_error: None,
             reg: runners::new_registry(),
             send_lock: Mutex::new(()),
+            app_lock: Mutex::new(()),
+            web_lock: Mutex::new(()),
             cancelled: Arc::new(Mutex::new(std::collections::HashSet::new())),
             sem: Semaphore::new(4),
             data_dir: dir.to_path_buf(),
@@ -3312,6 +3397,93 @@ mod tests {
             .text
             .contains("Cooldown"));
         assert!(ps_calls.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn whatsapp_se_usa_de_una_en_una() {
+        let dir = temp_dir("exclusivo");
+        let active = Arc::new(AtomicUsize::new(0));
+        let max = Arc::new(AtomicUsize::new(0));
+        let slow: Runner = {
+            let (active, max) = (active.clone(), max.clone());
+            Arc::new(move |_args, _key| {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok("ok".to_string())
+            })
+        };
+        // Dos contextos sobre la misma carpeta: como dos agentes en procesos distintos.
+        let ctxs: Vec<Ctx> = (0..2)
+            .map(|_| test_ctx_uia(&dir, slow.clone(), slow.clone(), slow.clone()))
+            .collect();
+        for tool in ["wa_read_chat", "waweb_read_chat"] {
+            max.store(0, Ordering::SeqCst);
+            std::thread::scope(|s| {
+                for i in 0..6 {
+                    let ctx = &ctxs[i % 2];
+                    s.spawn(move || {
+                        let out = dispatch(ctx, tool, &json!({ "to": "Ana" }), &format!("k{i}"));
+                        assert!(!out.is_error, "{}", out.text);
+                    });
+                }
+            });
+            assert_eq!(max.load(Ordering::SeqCst), 1, "{tool}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn peticion_cancelada_en_espera_no_se_ejecuta() {
+        let dir = temp_dir("cancelada");
+        let calls = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(calls.clone()),
+            recording_runner(calls.clone()),
+            recording_uia(calls.clone(), false),
+        );
+        cancel_request(&ctx, "k1");
+        let args = json!({ "to": "Ana", "text": "hola", "confirm": true });
+        for tool in ["wa_send_text", "waweb_send_text"] {
+            assert!(dispatch(&ctx, tool, &args, "k1").text.contains("cancelada"));
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn archivos_de_reglas_danados_bloquean_los_envios() {
+        let dir = temp_dir("reglas-danadas");
+        let calls = calls_log();
+        let mut ctx = test_ctx(
+            &dir,
+            recording_runner(calls.clone()),
+            recording_runner(calls.clone()),
+        );
+        let send = |ctx: &Ctx| {
+            let args = json!({ "to": "3001112233", "text": "hola", "confirm": true });
+            dispatch(ctx, "wa_send_text", &args, "k1")
+        };
+        ctx.cfg.problem = Some("wa-config.json ilegible: prueba".to_string());
+        let out = send(&ctx);
+        assert!(out.is_error);
+        assert_eq!(out.code.as_deref(), Some("WA_CONFIG_INVALID"));
+        ctx.cfg.problem = None;
+
+        let optout = dir.join("wa-optout.json");
+        std::fs::write(&optout, "[\"300111").unwrap();
+        assert!(send(&ctx).text.contains("wa-optout.json ilegible"));
+        assert!(dispatch(&ctx, "wa_optout_list", &json!({}), "k2").is_error);
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Revisar sin enviar sigue permitido, y sin el archivo se envía normal.
+        let dry = json!({ "to": "3001112233", "text": "hola", "dryRun": true });
+        assert!(!dispatch(&ctx, "wa_send_text", &dry, "k3").is_error);
+        std::fs::remove_file(&optout).unwrap();
+        assert!(!send(&ctx).is_error);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

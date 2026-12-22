@@ -192,29 +192,24 @@ pub fn same_contact(a: &str, b: &str) -> bool {
     false
 }
 
-/// Lista de contactos que pidieron no recibir mensajes.
-pub fn load_optout(path: &Path) -> Vec<String> {
-    let Ok(txt) = std::fs::read_to_string(path) else {
-        return Vec::new();
+/// Lista de contactos que pidieron no recibir mensajes (array o `{ "contacts": [] }`).
+/// Sin archivo está vacía; si el archivo existe pero no se entiende, es un error: darla
+/// por vacía permitiría escribir a quien pidió que no.
+pub fn load_optout(path: &Path) -> Result<Vec<String>, String> {
+    let bad = |why: String| format!("wa-optout.json ilegible: {why}");
+    let txt = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(bad(e.to_string())),
     };
-    match serde_json::from_str::<Value>(txt.trim_start_matches('\u{feff}')) {
-        Ok(Value::Array(a)) => a
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
-        Ok(Value::Object(o)) => o
-            .get("contacts")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    }
+    let value: Value =
+        serde_json::from_str(txt.trim_start_matches('\u{feff}')).map_err(|e| bad(e.to_string()))?;
+    value
+        .get("contacts")
+        .unwrap_or(&value)
+        .as_array()
+        .and_then(|a| a.iter().map(|c| c.as_str().map(str::to_string)).collect())
+        .ok_or_else(|| bad("debe ser una lista de textos".to_string()))
 }
 
 /// Añade un contacto al opt-out (sin duplicados).
@@ -223,7 +218,7 @@ pub fn optout_add(path: &Path, contact: &str) -> Result<Value, String> {
     if c.is_empty() {
         return Err("Falta el parámetro \"contact\" (string no vacío).".to_string());
     }
-    let mut list = load_optout(path);
+    let mut list = load_optout(path)?;
     if list.iter().any(|x| same_contact(x, &c)) {
         return Ok(json!({ "added": false, "contact": c, "total": list.len(), "contacts": list }));
     }
@@ -233,8 +228,9 @@ pub fn optout_add(path: &Path, contact: &str) -> Result<Value, String> {
 }
 
 /// ¿El contacto está en la lista de opt-out?
-pub fn is_opted_out(path: &Path, to: &str) -> bool {
-    !contact_identity(to).is_empty() && load_optout(path).iter().any(|x| same_contact(x, to))
+pub fn is_opted_out(path: &Path, to: &str) -> Result<bool, String> {
+    let list = load_optout(path)?;
+    Ok(!contact_identity(to).is_empty() && list.iter().any(|x| same_contact(x, to)))
 }
 
 // --- Plantillas ---
@@ -575,21 +571,14 @@ pub fn health_report(c: HealthChecks<'_>) -> (bool, Value) {
         Ok(t) => util::truncate(t.trim(), 400),
         Err(e) => util::truncate(e, 400),
     };
-    let (cfg_ok, cfg_healthy, cfg_detail) = match std::fs::read_to_string(c.config_path) {
-        Ok(txt) => match serde_json::from_str::<Value>(txt.trim_start_matches('\u{feff}')) {
-            Ok(v) if v.is_object() => (true, true, "wa-config.json legible.".to_string()),
-            Ok(_) => (
-                false,
-                false,
-                "wa-config.json no es un objeto JSON.".to_string(),
-            ),
-            Err(e) => (false, false, format!("wa-config.json ilegible: {e}")),
-        },
-        Err(_) => (
+    let (cfg_ok, cfg_healthy, cfg_detail) = match crate::config::read(c.config_path) {
+        (_, Some(problem)) => (false, false, problem),
+        (Value::Null, None) => (
             false,
             true,
             "wa-config.json no existe: se usan los valores por defecto.".to_string(),
         ),
+        _ => (true, true, "wa-config.json legible.".to_string()),
     };
     let audit_ok = std::fs::create_dir_all(c.data_dir).is_ok();
     let audit_file = c.data_dir.join("whatsapp-mcp-audit.jsonl");
@@ -701,8 +690,8 @@ mod tests {
     fn optout_agrega_dedup_y_detecta() {
         let dir = temp_dir("optout");
         let path = dir.join("wa-optout.json");
-        assert!(load_optout(&path).is_empty());
-        assert!(!is_opted_out(&path, "3001112233"));
+        assert!(load_optout(&path).unwrap().is_empty());
+        assert!(!is_opted_out(&path, "3001112233").unwrap());
 
         let first = optout_add(&path, "+57 300 111 2233").unwrap();
         assert_eq!(first["added"], true);
@@ -711,20 +700,28 @@ mod tests {
         assert_eq!(dup["total"], 1);
 
         optout_add(&path, "María José").unwrap();
-        assert!(is_opted_out(&path, "573001112233"));
+        assert!(is_opted_out(&path, "573001112233").unwrap());
         assert!(
-            is_opted_out(&path, "3001112233"),
+            is_opted_out(&path, "3001112233").unwrap(),
             "el número sin prefijo de país coincide por sufijo"
         );
         assert!(
-            is_opted_out(&path, "maria jose"),
+            is_opted_out(&path, "maria jose").unwrap(),
             "nombres sin acentos ni espacios"
         );
-        assert!(!is_opted_out(&path, "3009999999"));
+        assert!(!is_opted_out(&path, "3009999999").unwrap());
         assert!(optout_add(&path, "  ").is_err());
 
-        let list = load_optout(&path);
+        let list = load_optout(&path).unwrap();
         assert_eq!(list.len(), 2);
+
+        // Dañado: error, y añadir no pisa lo que había.
+        for bad in ["[\"300", "{}", "\"300\"", "[3001112233]", ""] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(load_optout(&path).is_err(), "{bad:?}");
+            assert!(optout_add(&path, "Ana").is_err(), "{bad:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

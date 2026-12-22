@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const readline = require('node:readline');
 const {
-  normalizeTo, clampInt, withCode, validFilePath, truncate, allowlistMatch,
+  normalizeTo, sameRecipient, clampInt, withCode, validFilePath, truncate, allowlistMatch,
   mimeTypeFor, parseBrowseTabs, pickWaTab, privateAuditEntry, noSendBlocked,
   toCsv, timeStamp, safeJson, formatMessagesText, formatChatsText, formatSearchText, labelPattern
 } = require('./lib');
@@ -41,9 +41,28 @@ const DEFAULTS = {
   wawebMaxFileBytes: 16 * 1024 * 1024 // máximo para waweb_send_file (se incrusta en el script)
 };
 
+// wa-config.json existe pero no se entiende: se bloquean los envíos reales, porque la
+// lista blanca y los límites quedarían desactivados sin avisar.
+let CONFIG_ERROR = null;
+function readConfig() {
+  let text;
+  try { text = fs.readFileSync(CONFIG_FILE, 'utf8'); } catch (e) {
+    if (e.code !== 'ENOENT') CONFIG_ERROR = e.message;
+    return {};
+  }
+  let raw;
+  try { raw = JSON.parse(text.replace(/^\uFEFF/, '')); } catch (e) { CONFIG_ERROR = e.message; return {}; }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { CONFIG_ERROR = 'no es un objeto JSON'; return {}; }
+  for (const key of ['allowlist', 'allowedRoots']) {
+    if (raw[key] !== undefined && !(Array.isArray(raw[key]) && raw[key].every(x => typeof x === 'string'))) {
+      CONFIG_ERROR = `"${key}" debe ser una lista de textos`;
+    }
+  }
+  return raw;
+}
+
 function loadConfig() {
-  let raw = {};
-  try { raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch { }
+  const raw = readConfig();
   const cfg = {
     ...DEFAULTS, ...raw,
     quietHours: { ...DEFAULTS.quietHours, ...(raw.quietHours || {}) },
@@ -129,6 +148,7 @@ function audit(entry) {
 
 // --- Procesos en vuelo (para cancelación) ---
 const inflight = new Map(); // requestId -> ChildProcess
+const cancelled = new Set();
 
 function execTracked(reqId, bin, args, { input, ...opts } = {}) {
   return new Promise((resolve) => {
@@ -145,7 +165,22 @@ function execTracked(reqId, bin, args, { input, ...opts } = {}) {
   });
 }
 
-async function runWa(args, reqId) {
+// Una sola operación a la vez por canal: otra podría cambiar de chat a mitad de un envío.
+function oneAtATime() {
+  let chain = Promise.resolve();
+  return (reqId, fn) => {
+    const run = chain.then(() => (reqId !== undefined && cancelled.has(reqId)
+      ? { isError: true, text: 'Petición cancelada antes de ejecutarse.' }
+      : fn()));
+    chain = run.then(() => { }, () => { });
+    return run;
+  };
+}
+const useApp = oneAtATime();
+const useWeb = oneAtATime();
+
+const runWa = (args, reqId) => useApp(reqId, () => runWaNow(args, reqId));
+async function runWaNow(args, reqId) {
   const r = await execTracked(reqId, 'powershell.exe',
     ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', WA_PS1, ...args],
     { timeout: CONFIG.timeouts.appMs, maxBuffer: 20 * 1024 * 1024, windowsHide: true });
@@ -187,7 +222,8 @@ async function ensureWaTab(reqId) {
   return { ...tab, tabId: WA_TAB };
 }
 
-async function runWaWeb(script, reqId) {
+const runWaWeb = (script, reqId) => useWeb(reqId, () => runWaWebNow(script, reqId));
+async function runWaWebNow(script, reqId) {
   const tab = await ensureWaTab(reqId);
   if (tab.isError) return tab;
   // Los scripts con base64 (adjuntos) pueden superar el límite de línea de comandos: stdin.
@@ -249,31 +285,42 @@ if (!(await search.isVisible().catch(() => false))) {
   search = page.locator('input[aria-label*="Buscar"], input[aria-label*="Search"]').first();
 }
 await search.waitFor({ timeout: 30000 });
-await search.fill(to);
+await search.fill(to.replace(/^@/, ''));
 await page.evaluate(() => new Promise(r => setTimeout(r, 700)));
-// Sin acentos, espacios ni mayúsculas: "Jose Perez" encuentra a "José Pérez".
-const __norm = (s) => (s || '').normalize('NFD').replace(/[\\u0300-\\u036f\\s]/g, '').toLowerCase();
-const __target = __norm(to.replace(/^@/, ''));
-let found = false;
-for (let i = 0; i < 16 && !found; i++) {
+// Solo vale el nombre exacto: abrir "Mariana" al pedir "Ana" enviaría a otra persona.
+const __same = ${sameRecipient};
+let __found = { ok: false, vistos: [] };
+for (let i = 0; i < 16 && !__found.ok; i++) {
   if (i) await page.evaluate(() => new Promise(r => setTimeout(r, 500)));
-  found = await page.evaluate((t) => {
-    const norm = (s) => (s || '').normalize('NFD').replace(/[\\u0300-\\u036f\\s]/g, '').toLowerCase();
-    const row = [...document.querySelectorAll('[role="row"]')].find(r => norm(r.innerText).includes(t));
-    if (!row) return false;
-    row.setAttribute('data-wa-target', '1');
-    return true;
-  }, __target);
+  __found = await page.evaluate((t) => {
+    const same = ${sameRecipient};
+    const titles = (r) => [(r.querySelector('span[title]') || {}).title, (r.innerText || '').trim().split('\\n')[0]].filter(Boolean);
+    const rows = [...document.querySelectorAll('[role="row"]')];
+    const row = rows.find(r => titles(r).some(n => same(n, t)));
+    if (row) row.setAttribute('data-wa-target', '1');
+    return { ok: !!row, vistos: rows.slice(0, 5).map(r => titles(r)[0]).filter(Boolean) };
+  }, to);
 }
-if (!found) throw new Error('No se encontró el chat de ' + to + ' en los resultados');
+if (!__found.ok) throw new Error('No se encontró el chat de ' + to + ' con ese nombre exacto. Aparecen: ' + (__found.vistos.join(', ') || 'ninguno') + '. Usa el nombre completo.');
 await page.locator('[data-wa-target="1"]').click();
 await page.evaluate(() => { const e = document.querySelector('[data-wa-target="1"]'); if (e) e.removeAttribute('data-wa-target'); });
 const box = page.locator('footer [contenteditable="true"], footer [role="textbox"]').first();
 await box.waitFor({ timeout: 20000 });
-const label = await box.getAttribute('aria-label') || '';
-const labelNorm = __norm(label);
-const digitsTok = __target.replace(/\\D/g, '');
-const ok = labelNorm.includes(__target) || (digitsTok.length >= 6 && labelNorm.replace(/\\D/g, '').includes(digitsTok));
+// Tras el clic puede verse aún el chat anterior: se espera a que la caja o la cabecera
+// nombren al destinatario, y si no lo hacen no se sigue.
+let label = '';
+let ok = false;
+for (let i = 0; i < 20 && !ok; i++) {
+  if (i) await page.evaluate(() => new Promise(r => setTimeout(r, 400)));
+  label = await box.getAttribute('aria-label') || '';
+  const header = await page.evaluate(() => {
+    const h = document.querySelector('#main header');
+    if (!h) return [];
+    return [...[...h.querySelectorAll('span[title]')].map(e => e.title), (h.innerText || '').trim().split('\\n')[0]];
+  });
+  const named = label.replace(/^(type a message|escrib(e|ir) un mensaje)\\s*((to|a|para)\\s+)?/i, '');
+  ok = [named, ...header].some(n => __same(n, to));
+}
 if (!ok) throw new Error('El chat abierto no parece ser ' + to + ' (caja: ' + label + ')');
 `;
 
@@ -281,6 +328,9 @@ if (!ok) throw new Error('El chat abierto no parece ser ' + to + ' (caja: ' + la
 function checkContactPolicy(to) {
   const contact = normalizeTo(to);
   const key = contactKey(to);
+  if (CONFIG_ERROR) {
+    return { ok: false, error: `No se envía nada: wa-config.json ilegible: ${CONFIG_ERROR}. Sin leerlo no se sabe a quién está permitido escribir. Repáralo y reinicia el servidor MCP.` };
+  }
   if (STATE_ERROR) {
     return { ok: false, error: `Estado de límites ilegible (${STATE_ERROR}). Repara o borra audit/wa-state.json conscientemente antes de enviar.` };
   }
@@ -825,7 +875,7 @@ async function dispatch(name, a = {}, reqId) {
       };
     }
     case 'waweb_open': {
-      const tab = await ensureWaTab(reqId);
+      const tab = await useWeb(reqId, () => ensureWaTab(reqId));
       return tab.isError ? tab : { isError: false, text: 'Pestaña de WhatsApp Web lista. ' + tab.text };
     }
     case 'waweb_list_chats': {
@@ -1161,7 +1211,6 @@ function fail(msg, code, message) {
 
 const rl = readline.createInterface({ input: process.stdin, terminal: false });
 let pending = 0;
-const cancelled = new Set();
 const SUPPORTED_PROTOCOLS = ['2024-11-05', '2025-03-26', '2025-06-18'];
 rl.on('line', async (line) => {
   if (!line.trim()) return;

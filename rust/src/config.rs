@@ -26,6 +26,9 @@ pub struct AuditCfg {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// `wa-config.json` existe pero no se entiende: los envíos reales se bloquean,
+    /// porque la lista blanca y los límites quedarían desactivados sin avisar.
+    pub problem: Option<String>,
     pub allowlist: Vec<String>,
     pub allowed_roots: Vec<String>,
     pub cooldown_hours_per_contact: f64,
@@ -45,6 +48,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            problem: None,
             allowlist: Vec::new(),
             allowed_roots: Vec::new(),
             cooldown_hours_per_contact: 6.0,
@@ -99,17 +103,63 @@ pub fn config_path() -> PathBuf {
     root_dir().join("wa-config.json")
 }
 
+/// Lee el JSON de configuración y su problema, si lo hay. Sin archivo: `(Null, None)`.
+pub fn read(path: &std::path::Path) -> (Value, Option<String>) {
+    let bad = |why: String| Some(format!("wa-config.json ilegible: {why}"));
+    let txt = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Value::Null, None),
+        Err(e) => return (Value::Null, bad(e.to_string())),
+    };
+    match serde_json::from_str::<Value>(txt.trim_start_matches('\u{feff}')) {
+        Ok(v) if v.is_object() => {
+            let problem = wrong_type(&v).and_then(bad);
+            (v, problem)
+        }
+        Ok(_) => (Value::Null, bad("no es un objeto JSON".to_string())),
+        Err(e) => (Value::Null, bad(e.to_string())),
+    }
+}
+
+/// Primera regla de envío con un tipo equivocado (se ignoraría en silencio).
+fn wrong_type(root: &Value) -> Option<String> {
+    let texts = |v: &Value| {
+        v.as_array()
+            .map(|a| a.iter().all(Value::is_string))
+            .unwrap_or(false)
+    };
+    type Rule<'a> = (&'a str, &'a dyn Fn(&Value) -> bool, &'a str);
+    let rules: [Rule; 9] = [
+        ("/allowlist", &texts, "una lista de textos"),
+        ("/allowedRoots", &texts, "una lista de textos"),
+        ("/cooldownHoursPerContact", &Value::is_number, "un número"),
+        ("/dailyLimitPerContact", &Value::is_i64, "un número entero"),
+        ("/minSendIntervalMs", &Value::is_u64, "un entero positivo"),
+        ("/quietHours", &Value::is_object, "un objeto"),
+        ("/quietHours/enabled", &Value::is_boolean, "true o false"),
+        ("/quietHours/start", &Value::is_i64, "una hora entera"),
+        ("/quietHours/end", &Value::is_i64, "una hora entera"),
+    ];
+    rules.iter().find_map(|(path, valid, expected)| {
+        let v = root.pointer(path)?;
+        (!valid(v)).then(|| {
+            let key = path[1..].replace('/', ".");
+            format!("\"{key}\" debe ser {expected}")
+        })
+    })
+}
+
 /// Lee `wa-config.json` sobre los defaults, coercionando y acotando cada campo.
 ///
 /// — Ensures: `daily_limit_per_contact >= 1`, `cooldown_hours_per_contact >= 0`,
 /// horas de silencio en `[0, 23]`, timeouts y topes de auditoría por encima de
-/// cero — sea cual sea el contenido del JSON (inválido → defaults).
+/// cero — sea cual sea el contenido del JSON (inválido → defaults y `problem`).
 pub fn load() -> Config {
-    let mut cfg = Config::default();
-    let raw: Value = std::fs::read_to_string(config_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null);
+    let (raw, problem) = read(&config_path());
+    let mut cfg = Config {
+        problem,
+        ..Config::default()
+    };
     if let Some(v) = raw.get("allowlist").and_then(Value::as_array) {
         cfg.allowlist = v
             .iter()
@@ -185,4 +235,43 @@ pub fn load() -> Config {
     debug_assert!(cfg.timeouts.app_ms >= 1000 && cfg.timeouts.browse_ms >= 1000);
     debug_assert!(cfg.audit.max_bytes >= 1024 && cfg.audit.keep_files >= 1);
     cfg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configuracion_danada_se_detecta() {
+        let path = std::env::temp_dir().join(format!("wa-config-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            read(&path),
+            (Value::Null, None),
+            "sin archivo no hay problema"
+        );
+
+        let ejemplo =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../wa-config.example.json");
+        assert_eq!(read(&ejemplo).1, None);
+        std::fs::write(&path, "\u{feff}{\"allowlist\":[\"Ana\"]}").unwrap();
+        assert_eq!(read(&path).1, None, "el BOM del Bloc de notas se acepta");
+
+        for bad in [
+            "",
+            "{\"allowlist\":[\"Ana\"",
+            "[]",
+            "{\"allowlist\":\"Ana\"}",
+            "{\"allowlist\":[3001112233]}",
+            "{\"dailyLimitPerContact\":\"5\"}",
+            "{\"quietHours\":{\"enabled\":\"true\"}}",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let problem = read(&path)
+                .1
+                .unwrap_or_else(|| panic!("no detectado: {bad}"));
+            assert!(problem.starts_with("wa-config.json ilegible"), "{problem}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 }

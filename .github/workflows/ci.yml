@@ -34,6 +34,10 @@ jobs:
           $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\wa.ps1", [ref]$tokens, [ref]$errors)
           if ($errors -and $errors.Count) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
           Write-Host "wa.ps1: sintaxis OK"
+      - name: Destinatarios exactos en wa.ps1
+        if: matrix.node-version == 20
+        shell: powershell
+        run: .\tests\wa-recipients.ps1
       - name: Smoke test MCP (initialize + tools/list)
         if: matrix.node-version == 20
         shell: pwsh

@@ -248,7 +248,9 @@ Y en tu cliente (ejemplo con el formato `mcpServers` de Claude/Cursor):
 ## Solución de problemas
 
 - **«Ventana de WhatsApp no encontrada»** - abre la app con `wa_open_app` (o a mano) y reintenta.
-- **«El chat abierto no parece ser X»** - usa el nombre exacto como aparece en `wa_list_chats` (o el número completo).
+- **«No se encontró el chat X con ese nombre exacto»** - búscalo con `wa_search_chats` y usa su nombre completo tal como aparece.
+- **«El chat abierto no parece ser X»** - WhatsApp no llegó a mostrar ese chat; no se envió nada. Reintenta sin usar el teclado ni el mouse.
+- **«No se envía nada: wa-config.json ilegible»** (o `wa-optout.json`) - corrige el archivo que indica el error y reinicia el servidor.
 - **«No se encontró la caja de mensaje»** - cierra modales/ventanas emergentes de WhatsApp y reintenta.
 - **«CLI browse no encontrado»** - instala `browse` o define `BROWSE_BIN` con su ruta; el modo navegador no funciona sin él.
 - **La ventana no recibe foco** - evita usar el mouse/teclado mientras el MCP opera la app.

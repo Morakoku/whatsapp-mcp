@@ -295,44 +295,76 @@ impl WaApp {
         self.set_text_keys(&search, query)?;
         std::thread::sleep(Duration::from_millis(150));
 
-        // El filtro se asentó cuando la PRIMERA fila de chat (con hora) es el contacto.
-        let first = wait_until(WAIT_MS, 250, || {
+        // Espera a ver la misma fila, con el nombre exacto, en 3 sondeos seguidos.
+        let mut problem = String::new();
+        let mut last = String::new();
+        let mut repeats = 0;
+        let target = wait_until(WAIT_MS, 250, || {
             let rows = self.chat_rows(win).unwrap_or_default();
             let names: Vec<String> = rows.iter().map(name_of).collect();
-            let first = first_chat_row_name(&names)?;
-            if name_matches(&first, contact) {
-                Some(first.to_string())
-            } else {
-                None
+            match pick_chat_row(&names, contact) {
+                Ok(i) => {
+                    repeats = if names[i] == last { repeats + 1 } else { 0 };
+                    last = names[i].clone();
+                    (repeats >= 2).then(|| rows[i].clone())
+                }
+                Err(e) => {
+                    problem = e;
+                    repeats = 0;
+                    last.clear();
+                    None
+                }
             }
         })
-        .ok_or_else(|| format!("El buscador no mostró '{contact}' como primer resultado."))?;
-
-        // Re-localiza la fila (la lista cambia mientras se filtra) y actívala.
-        let rows = self.chat_rows(win)?;
-        let target = rows
-            .into_iter()
-            .find(|r| {
-                let n = name_of(r);
-                has_row_stamp(&n) && name_matches(&n, contact)
-            })
-            .ok_or_else(|| format!("La fila '{first}' desapareció antes de poder abrirla."))?;
+        .ok_or_else(|| {
+            if problem.is_empty() {
+                format!("La lista de chats no se estabilizó al buscar '{contact}'.")
+            } else {
+                problem.clone()
+            }
+        })?;
         let method = self.activate_row(&target)?;
-        let mut edit = wait_until(WAIT_MS, 250, || self.message_edit(win).ok());
-        if edit.is_none() && method != "mouse" {
+        let mut opened = self.wait_chat_open(win, contact);
+        if opened.is_err() && method != "mouse" && chat_row_is(&name_of(&target), contact) {
             // El patrón no abrió el chat: un clic real suele resolverlo.
             let _ = target.click();
-            edit = wait_until(WAIT_MS, 250, || self.message_edit(win).ok());
+            opened = self.wait_chat_open(win, contact);
         }
-        let edit = edit.ok_or_else(|| "No se abrió la caja de mensaje del chat.".to_string())?;
-        std::thread::sleep(Duration::from_millis(300));
-        let label = name_of(&edit);
-        if compose_box_matches(&label, contact) == Some(false) {
-            return Err(format!(
-                "El chat abierto no parece ser '{contact}' (caja: '{label}')."
-            ));
-        }
-        Ok(label)
+        opened
+    }
+
+    /// Espera a que el chat abierto sea el de `contact` y devuelve el nombre de la caja
+    /// de mensaje. Hace falta una prueba positiva (la caja o la cabecera lo nombran):
+    /// justo tras el clic, la caja visible puede ser todavía la del chat anterior.
+    fn wait_chat_open(&self, win: &UIElement, contact: &str) -> Result<String, String> {
+        let mut label = None;
+        let opened = wait_until(WAIT_MS, 250, || {
+            let name = name_of(&self.message_edit(win).ok()?);
+            let ok = compose_box_matches(&name, contact) == Some(true)
+                || self.header_names_contact(win, contact);
+            label = Some(name.clone());
+            ok.then_some(name)
+        });
+        opened.ok_or_else(|| match label {
+            None => "No se abrió la caja de mensaje del chat.".to_string(),
+            Some(l) => format!("El chat abierto no parece ser '{contact}' (caja: '{l}')."),
+        })
+    }
+
+    /// ¿Algún texto de la cabecera del chat es exactamente el contacto?
+    fn header_names_contact(&self, win: &UIElement, contact: &str) -> bool {
+        let bottom = header_bottom(win);
+        [ControlType::Text, ControlType::Button, ControlType::Group]
+            .into_iter()
+            .flat_map(|ct| self.elements_of(win, ct, 25, 250))
+            .any(|e| {
+                e.get_bounding_rectangle()
+                    .map(|r| {
+                        r.get_width() > 0 && r.get_left() >= CHAT_AREA_X && r.get_bottom() <= bottom
+                    })
+                    .unwrap_or(false)
+                    && same_recipient(&name_of(&e), contact)
+            })
     }
 
     /// Grupos de mensaje visibles en el panel derecho (burbujas y estados de recibo),
@@ -1364,11 +1396,15 @@ fn name_words(s: &str) -> Vec<String> {
     let folded: String = s
         .to_lowercase()
         .chars()
-        .map(|c| {
-            crate::util::fold(&c.to_string())
+        .filter(|c| !('\u{0300}'..='\u{036f}').contains(c))
+        .map(|c| match c {
+            'ã' | 'å' => 'a',
+            'õ' => 'o',
+            'ç' => 'c',
+            _ => crate::util::fold(&c.to_string())
                 .chars()
                 .next()
-                .unwrap_or(if c.is_alphanumeric() { c } else { ' ' })
+                .unwrap_or(if c.is_alphanumeric() { c } else { ' ' }),
         })
         .collect();
     folded.split_whitespace().map(str::to_string).collect()
@@ -1376,11 +1412,13 @@ fn name_words(s: &str) -> Vec<String> {
 
 /// ¿`name` es exactamente `target`? Nombre completo o el mismo teléfono (con o sin
 /// código de país). A diferencia de [`name_matches`], "Ana" no es "Mariana" ni "Ana Ruiz".
+/// Misma semántica que `sameRecipient` (lib.js) y `Test-SameRecipient` (wa.ps1).
 pub fn same_recipient(name: &str, target: &str) -> bool {
+    let target = target.trim().trim_start_matches('@');
     let (n, t) = (name_words(name), name_words(target));
     if n.is_empty() || t.is_empty() {
         // Solo emoji o símbolos: únicamente vale la igualdad literal.
-        return !target.trim().is_empty() && name.trim() == target.trim();
+        return !target.is_empty() && name.trim() == target;
     }
     if n == t {
         return true;
@@ -1388,6 +1426,87 @@ pub fn same_recipient(name: &str, target: &str) -> bool {
     let (dn, dt) = (n.concat(), t.concat());
     let phone = |d: &str| d.len() >= 8 && d.chars().all(|c| c.is_ascii_digit());
     phone(&dn) && phone(&dt) && (dn.ends_with(&dt) || dt.ends_with(&dn))
+}
+
+/// ¿La palabra es el sello de una fila de chat (hora, día o fecha)?
+fn is_stamp_word(word: &str) -> bool {
+    let w = word.trim_end_matches([',', '.']).to_lowercase();
+    w.starts_with(|c: char| c.is_ascii_digit()) && (has_time(&w) || has_date_stamp(&w))
+        || STAMP_WORDS.contains(&w.as_str())
+}
+
+/// Títulos posibles de una fila de chat: lo que hay antes de un sello, o la fila
+/// entera. Nunca el último mensaje, que va detrás del sello.
+fn chat_row_titles(raw: &str) -> Vec<String> {
+    let label = chat_row_label(raw);
+    let words: Vec<&str> = label.split(' ').collect();
+    (1..=words.len())
+        .filter(|k| *k == words.len() || is_stamp_word(words[*k]))
+        .map(|k| words[..k].join(" "))
+        .collect()
+}
+
+/// ¿La fila de la lista es el chat de `target`? Compara el título, no el mensaje.
+pub fn chat_row_is(raw: &str, target: &str) -> bool {
+    chat_row_titles(raw)
+        .iter()
+        .any(|t| same_recipient(t, target))
+}
+
+/// Elige la fila del chat que se llama exactamente `target`.
+///
+/// El buscador repite el chat en la sección de mensajes: se ignora si se ve su
+/// título. Si no se ven secciones, dos filas iguales pueden ser el mismo chat y se
+/// usa la primera (la de chats va antes).
+pub fn pick_chat_row(names: &[String], target: &str) -> Result<usize, String> {
+    let section = |n: &String, titles: &[&str]| titles.contains(&n.trim().to_lowercase().as_str());
+    let end = names
+        .iter()
+        .position(|n| section(n, &["messages", "mensajes"]))
+        .unwrap_or(names.len());
+    let has_sections = end < names.len() || names.iter().any(|n| section(n, &["chats"]));
+    let mut hits: Vec<usize> = (0..end)
+        .filter(|i| chat_row_is(&names[*i], target))
+        .collect();
+    if hits.len() > 1 {
+        // "Ana" y "Ana 🔥" se parecen al ignorar signos: gana la igualdad literal.
+        let wanted = collapse_ws(target.trim().trim_start_matches('@')).to_lowercase();
+        let literal: Vec<usize> = hits
+            .iter()
+            .copied()
+            .filter(|i| {
+                chat_row_titles(&names[*i])
+                    .iter()
+                    .any(|t| t.to_lowercase() == wanted)
+            })
+            .collect();
+        if !literal.is_empty() {
+            hits = literal;
+        }
+    }
+    match hits.as_slice() {
+        [] => {
+            let similar: Vec<String> = names[..end]
+                .iter()
+                .filter_map(|n| chat_row_titles(n).into_iter().next())
+                .filter(|t| name_matches(t, target))
+                .take(5)
+                .collect();
+            Err(if similar.is_empty() {
+                format!("No se encontró el chat '{target}'.")
+            } else {
+                format!(
+                    "No se encontró el chat '{target}' con ese nombre exacto. Parecidos: {}. Usa el nombre completo.",
+                    similar.join(", ")
+                )
+            })
+        }
+        [_, _, ..] if has_sections => Err(format!(
+            "Hay {} chats llamados '{target}': no se abre ninguno para no equivocarse de persona. Cambia el nombre de uno en tus contactos.",
+            hits.len()
+        )),
+        [i, ..] => Ok(*i),
+    }
 }
 
 /// Elige la única fila que es exactamente `target`. Con cero o varias, error: un
@@ -1464,6 +1583,30 @@ pub fn has_time(s: &str) -> bool {
     time_count(s) > 0
 }
 
+/// Sellos de fila que no son hora ni fecha.
+const STAMP_WORDS: [&str; 20] = [
+    "today",
+    "yesterday",
+    "hoy",
+    "ayer",
+    "lunes",
+    "martes",
+    "miércoles",
+    "miercoles",
+    "jueves",
+    "viernes",
+    "sábado",
+    "sabado",
+    "domingo",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+];
+
 /// ¿El nombre lleva un sello de fila de chat? Hoy es una hora, pero los chats de
 /// días anteriores muestran "Yesterday"/"Hoy", un día de semana ("Friday") o la
 /// fecha. Exigir solo la hora dejaba fuera a todo chat que no fuera de hoy.
@@ -1472,29 +1615,7 @@ pub fn has_row_stamp(s: &str) -> bool {
         return true;
     }
     let low = s.to_lowercase();
-    const WORDS: [&str; 20] = [
-        "today",
-        "yesterday",
-        "hoy",
-        "ayer",
-        "lunes",
-        "martes",
-        "miércoles",
-        "miercoles",
-        "jueves",
-        "viernes",
-        "sábado",
-        "sabado",
-        "domingo",
-        "monday",
-        "tuesday",
-        "wednesday",
-        "thursday",
-        "friday",
-        "saturday",
-        "sunday",
-    ];
-    if WORDS.iter().any(|w| low.contains(w)) {
+    if STAMP_WORDS.iter().any(|w| low.contains(w)) {
         return true;
     }
     has_date_stamp(s)
@@ -1549,18 +1670,6 @@ pub fn is_status_name(name: &str) -> bool {
         name.trim().to_lowercase().as_str(),
         "delivered" | "read" | "sent" | "seen" | "entregado" | "leído" | "leido" | "enviado"
     )
-}
-
-/// Primera fila de chat real: con sello (hora, día o fecha) y sin chats
-/// fijados ni mensajes de sistema.
-pub fn first_chat_row_name(names: &[String]) -> Option<String> {
-    names.iter().find_map(|n| {
-        let n = n.trim();
-        if n.is_empty() || is_pinned_row(n) || !has_row_stamp(n) {
-            return None;
-        }
-        Some(n.to_string())
-    })
 }
 
 /// ¿`s` termina con `suf` sin distinguir mayúsculas? (sin asignar un lowercase largo)
@@ -1713,7 +1822,11 @@ pub fn query_variants(contact: &str) -> Vec<String> {
 /// ¿La caja de mensaje nombra al contacto? `None` si solo tiene el placeholder.
 pub fn compose_box_matches(label: &str, contact: &str) -> Option<bool> {
     let mut rest = label.trim();
-    for p in ["Type a message", "Escribir un mensaje"] {
+    for p in [
+        "Type a message",
+        "Escribir un mensaje",
+        "Escribe un mensaje",
+    ] {
         if rest.to_lowercase().starts_with(&p.to_lowercase()) {
             rest = rest.get(p.len()..).unwrap_or("").trim();
             break;
@@ -1728,7 +1841,7 @@ pub fn compose_box_matches(label: &str, contact: &str) -> Option<bool> {
     if rest.is_empty() {
         None
     } else {
-        Some(name_matches(rest, contact))
+        Some(same_recipient(rest, contact))
     }
 }
 
@@ -2160,16 +2273,42 @@ mod tests {
     }
 
     #[test]
-    fn mismo_destinatario_por_telefono_y_otros_alfabetos() {
-        assert!(same_recipient("+57 300 111 2233", "3001112233"));
-        assert!(same_recipient("300 111 2233", "+573001112233"));
-        assert!(!same_recipient("+57 300 111 2234", "3001112233"));
-        assert!(!same_recipient("Ana 3001112233", "3001112233"));
-        assert!(same_recipient("Иван", "иван"));
-        assert!(!same_recipient("Иван", "Олег"));
-        assert!(same_recipient("🔥", "🔥"));
-        assert!(!same_recipient("🔥", "🎉"));
-        assert!(!same_recipient("", ""));
+    fn destinatarios_y_filas_segun_los_casos_compartidos() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/recipients.json");
+        let cases: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let check = |key: &str, f: fn(&str, &str) -> bool| {
+            for c in cases[key].as_array().unwrap() {
+                let (a, b) = (c[0].as_str().unwrap(), c[1].as_str().unwrap());
+                assert_eq!(f(a, b), c[2].as_bool().unwrap(), "{key}: {a:?} / {b:?}");
+            }
+        };
+        check("sameRecipient", same_recipient);
+        check("chatRow", chat_row_is);
+    }
+
+    #[test]
+    fn abrir_chat_elige_la_fila_exacta() {
+        let v = |rows: &[&str]| rows.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let rows = v(&["Mariana 4:15 PM hola", "Beto 4:10 PM Ana", "Ana 4:00 PM ok"]);
+        assert_eq!(pick_chat_row(&rows, "Ana"), Ok(2));
+        let err = pick_chat_row(&rows[..2], "Ana").unwrap_err();
+        assert!(err.contains("Parecidos: Mariana."), "{err}");
+        assert!(pick_chat_row(&[], "Ana").is_err());
+        // La igualdad literal desempata nombres que solo difieren en un emoji.
+        let emoji = v(&["Chats", "Ana 🔥 4:15 PM", "Ana 4:00 PM"]);
+        assert_eq!(pick_chat_row(&emoji, "Ana"), Ok(2));
+        assert_eq!(pick_chat_row(&emoji, "Ana 🔥"), Ok(1));
+        // Homónimos: error si las secciones permiten saber que son chats distintos.
+        let twins = v(&["Chats", "Ana 4:15 PM a", "Ana Ayer b"]);
+        assert!(pick_chat_row(&twins, "Ana")
+            .unwrap_err()
+            .contains("2 chats"));
+        // El mismo chat repetido en la sección de mensajes no es ambiguo.
+        let hits = v(&["Chats", "Ana 4:15 PM a", "Messages", "Ana Ayer b"]);
+        assert_eq!(pick_chat_row(&hits, "Ana"), Ok(1));
+        assert_eq!(pick_chat_row(&twins[1..], "Ana"), Ok(0));
     }
 
     #[test]
@@ -2184,21 +2323,6 @@ mod tests {
     }
 
     #[test]
-    fn primera_fila_de_chat_ignora_no_horas_y_fijados() {
-        let names = vec![
-            "Pinned chat".to_string(),
-            "Archived".to_string(),
-            "Chat fijado Pinned chat".to_string(),
-            "Ana 4:15 PM".to_string(),
-            "Beto 10:05 a.m.".to_string(),
-        ];
-        assert_eq!(first_chat_row_name(&names).as_deref(), Some("Ana 4:15 PM"));
-        assert_eq!(first_chat_row_name(&[]), None);
-        assert_eq!(first_chat_row_name(&["sin hora".to_string()]), None);
-        assert_eq!(first_chat_row_name(&["Se fijó el chat.".to_string()]), None);
-    }
-
-    #[test]
     fn sello_de_fila_acepta_dia_y_fecha_no_solo_hora() {
         // El caso real que fallaba: chat del viernes buscado por nombre.
         assert!(has_row_stamp("Nativa Friday 😱😱😱😱"));
@@ -2208,11 +2332,6 @@ mod tests {
         assert!(has_row_stamp("Ana 4:15 PM"));
         assert!(!has_row_stamp("sin hora"));
         assert!(!has_row_stamp("Ana"));
-        let names = vec!["Chats".to_string(), "Nativa Friday 😱".to_string()];
-        assert_eq!(
-            first_chat_row_name(&names).as_deref(),
-            Some("Nativa Friday 😱")
-        );
     }
 
     #[test]
@@ -2239,6 +2358,11 @@ mod tests {
         assert_eq!(compose_box_matches("Escribir un mensaje", "María"), None);
         assert_eq!(
             compose_box_matches("Type a message to Otra Persona", "María José"),
+            Some(false)
+        );
+        // Antes "Ana" aceptaba el chat de "Mariana".
+        assert_eq!(
+            compose_box_matches("Type a message to Mariana", "Ana"),
             Some(false)
         );
     }

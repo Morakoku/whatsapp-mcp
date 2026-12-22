@@ -11,6 +11,21 @@ function normalizeTo(to) {
   return t;
 }
 
+// ¿`name` es exactamente `target`? Nombre completo (sin acentos, mayúsculas ni signos) o
+// el mismo teléfono con o sin código de país. "Ana" no es "Mariana" ni "Ana Ruiz".
+// También se inyecta en la página de WhatsApp Web (y web.rs lleva una copia idéntica):
+// no puede usar nada de fuera de la función.
+function sameRecipient(name, target) {
+  const words = (s) => String(s || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const t = String(target || '').trim().replace(/^@+/, '');
+  const a = words(name), b = words(t);
+  if (!a || !b) return t !== '' && String(name || '').trim() === t;
+  if (a === b) return true;
+  const x = a.replace(/ /g, ''), y = b.replace(/ /g, '');
+  const phone = /^[0-9]{8,}$/;
+  return phone.test(x) && phone.test(y) && (x.endsWith(y) || y.endsWith(x));
+}
+
 // Entero acotado con valor por defecto.
 function clampInt(value, { min = 1, max = 50, def = 12 } = {}) {
   const n = Number(value);
@@ -30,6 +45,7 @@ function errorCodeFor(text) {
   if (/Timeout|timed out|han pasado demasiado/i.test(t)) return 'WA_TIMEOUT';
   if (/isn't connected|is not connected|no está conectado/i.test(t)) return 'WA_BROWSER_NOT_CONNECTED';
   if (/Falta el parámetro/i.test(t)) return 'WA_PARAM_MISSING';
+  if (/wa-config.*ilegible/i.test(t)) return 'WA_CONFIG_INVALID';
   if (/espera|rate|demasiados/i.test(t)) return 'WA_RATE_LIMITED';
   return 'WA_ERROR';
 }
@@ -291,7 +307,7 @@ function safeJson(text, fallback = null) {
 }
 
 module.exports = {
-  normalizeTo, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate,
+  normalizeTo, sameRecipient, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate,
   resolveMedia, allowlistMatch,
   escapeRegExp, labelPattern, mimeTypeFor, parseBrowseTabs, pickWaTab, parseMessageMeta,
   messageDirection, formatMessagesText, formatChatsText, formatSearchText, maskDigits,
