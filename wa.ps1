@@ -1142,9 +1142,14 @@ switch ($Command) {
       }
       if (-not $attach) { throw 'No se encontró el botón Attach.' }
       Click-Element $attach | Out-Null
-      $doc = Wait-Until -TimeoutMs 5000 {
+      $doc = Wait-Until -TimeoutMs 8000 {
         $d = Find-By $script:WaWin 'Document' $CT::MenuItem
         if (-not $d) { $d = Find-By $script:WaWin 'Documento' $CT::MenuItem }
+        if (-not $d) { $d = Find-By $script:WaWin 'Document' $CT::Button }
+        if (-not $d) { $d = Find-By $script:WaWin 'Documento' $CT::Button }
+        if (-not $d) { $d = Find-By $script:WaWin 'Document' $CT::ListItem }
+        if (-not $d) { $d = Find-By $script:WaWin 'Documento' $CT::ListItem }
+        if (-not $d) { $d = Find-Prefix $script:WaWin @('Document', 'Documento') $null }
         return $d
       }
       if (-not $doc) { throw 'No se encontró la opción Document.' }
