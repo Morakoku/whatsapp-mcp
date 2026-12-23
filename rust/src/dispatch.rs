@@ -9,10 +9,15 @@ use serde_json::{json, Value};
 
 use crate::assistant;
 use crate::campaign::{self, Client, DateTime, HourValue, Options, PlanInput};
-use crate::config::Config;
+use crate::campaign_run;
+use crate::clients;
+use crate::config::{self, Config, Live};
 use crate::humanizer::HumanizeOptions;
+use crate::messages::{self, Msg};
 use crate::metrics::MetricsLog;
+use crate::op;
 use crate::runners::{self, Registry};
+use crate::schedule;
 use crate::state::{self, IdemEntry, State};
 use crate::uia_app;
 use crate::util;
@@ -27,7 +32,8 @@ pub type Runner = Arc<dyn Fn(&[&str], &str) -> Result<String, String> + Send + S
 pub type RunnerStdin = Arc<dyn Fn(&[&str], &str, &str) -> Result<String, String> + Send + Sync>;
 
 pub struct Ctx {
-    pub cfg: Config,
+    /// Configuración vigente (se relee en cada petición).
+    pub cfg: Arc<Live>,
     pub state: Arc<Mutex<State>>,
     pub state_error: Option<String>,
     pub reg: Registry,
@@ -96,13 +102,28 @@ impl Drop for SemGuard<'_> {
 }
 
 impl Ctx {
+    /// ¿El cliente canceló esta petición?
+    pub fn is_cancelled(&self, key: &str) -> bool {
+        self.cancelled
+            .lock()
+            .map(|c| c.contains(key))
+            .unwrap_or(false)
+    }
+    pub fn optout_file(&self) -> PathBuf {
+        self.data_dir.join("wa-optout.json")
+    }
+    pub fn clients_file(&self) -> PathBuf {
+        self.data_dir.join("wa-clients.json")
+    }
     pub fn new(cfg: Config) -> Self {
         let (st, err) = state::load();
         let reg = runners::new_registry();
         let data_dir = state::data_dir();
         let metrics = Arc::new(MetricsLog::load(data_dir.join("wa-metrics.json")));
 
-        let app_timeout = Duration::from_millis(cfg.timeouts.app_ms);
+        let cfg = Arc::new(Live::new(cfg, true));
+
+        let cfg_wa = cfg.clone();
         let reg_wa = reg.clone();
         let runner_wa: Runner = Arc::new(move |args, key| {
             let ps1 = runners::wa_ps1_path()
@@ -116,10 +137,11 @@ impl Ctx {
             for a in args {
                 cmd.arg(a);
             }
-            runners::run(cmd, app_timeout, key, &reg_wa)
+            let timeout = Duration::from_millis(cfg_wa.timeouts.app_ms);
+            runners::run(cmd, timeout, key, &reg_wa)
         });
 
-        let browse_timeout = Duration::from_millis(cfg.timeouts.browse_ms);
+        let cfg_browse = cfg.clone();
         let reg_browse = reg.clone();
         let runner_browse: Runner = Arc::new(move |args, key| {
             let bin = runners::browse_bin()
@@ -128,10 +150,12 @@ impl Ctx {
             for a in args {
                 cmd.arg(a);
             }
-            runners::run(cmd, browse_timeout, key, &reg_browse)
+            let timeout = Duration::from_millis(cfg_browse.timeouts.browse_ms);
+            runners::run(cmd, timeout, key, &reg_browse)
         });
 
         let reg_browse_stdin = reg.clone();
+        let cfg_stdin = cfg.clone();
         let runner_browse_stdin: RunnerStdin = Arc::new(move |args, input, key| {
             let bin = runners::browse_bin()
                 .ok_or("CLI browse no encontrado. Instálalo o define BROWSE_BIN.")?;
@@ -139,7 +163,8 @@ impl Ctx {
             for a in args {
                 cmd.arg(a);
             }
-            runners::run_with_input(cmd, browse_timeout, key, &reg_browse_stdin, Some(input))
+            let timeout = Duration::from_millis(cfg_stdin.timeouts.browse_ms);
+            runners::run_with_input(cmd, timeout, key, &reg_browse_stdin, Some(input))
         });
 
         let runner_uia: Runner = Arc::new(|args, _key| uia_run(args));
@@ -194,6 +219,14 @@ impl ToolOut {
             extra: None,
         }
     }
+    /// Contenido escrito por otras personas: el servidor lo marca como datos.
+    fn third_party(mut self) -> Self {
+        if !self.is_error {
+            let extra = self.extra.get_or_insert_with(|| json!({}));
+            extra["untrusted"] = json!(true);
+        }
+        self
+    }
     fn from_result(r: Result<String, String>) -> Self {
         match r {
             Ok(t) => ToolOut::ok(t),
@@ -243,61 +276,95 @@ fn allowlist_match(allowlist: &[String], key: &str) -> bool {
     })
 }
 
-/// Puerta de envío real (nunca para dryRun): estado legible, sin opt-out,
-/// allowlist, cooldown, límite diario y horario de silencio.
+/// Motivo por el que no se envía.
+#[derive(Debug)]
+pub(crate) struct Block {
+    pub(crate) text: String,
+    /// Afecta a cualquier contacto (no solo a este): una campaña debe detenerse.
+    pub(crate) global: bool,
+}
+
+/// Puerta de envío real: estado y reglas legibles, sin opt-out, allowlist, cooldown,
+/// límite diario y horario de silencio. Las reglas se aplican a la persona, se la nombre
+/// por su nombre o por su número (ver [`clients`]).
 ///
 /// — Requires: `to` no vacío y sin `-` inicial (lo valida `dispatch` antes:
 /// sin eso, un `-Option` se colaría como argumento de PowerShell).
-/// — Ensures: `Ok(())` solo si ninguna regla bloquea; en caso contrario `Err`
-/// con el motivo legible.
-fn check_policy(ctx: &Ctx, to: &str) -> Result<(), String> {
+/// — `is_reply`: contestar a un mensaje no espera el cooldown.
+pub(crate) fn check_policy(ctx: &Ctx, to: &str, is_reply: bool) -> Result<(), Block> {
     debug_assert!(!to.trim().is_empty(), "check_policy sin destinatario");
     debug_assert!(!to.starts_with('-'), "check_policy con destino tipo opción");
+    let global = |text: String| Block { text, global: true };
+    let person = |text: String| Block {
+        text,
+        global: false,
+    };
+    if ctx.cfg.no_send || ctx.cfg.read_only {
+        return Err(global(
+            "Envío real bloqueado por --no-send / WA_NO_SEND=1 o por el modo de solo lectura."
+                .to_string(),
+        ));
+    }
     if let Some(e) = &ctx.state_error {
-        return Err(format!("Estado de límites ilegible ({e}). Repara o borra audit/wa-state.json conscientemente antes de enviar."));
+        return Err(global(format!("Estado de límites ilegible ({e}). Repara o borra audit/wa-state.json conscientemente antes de enviar.")));
     }
     if let Some(e) = &ctx.cfg.problem {
-        return Err(format!(
-            "No se envía nada: {e}. Sin leerlo no se sabe a quién está permitido escribir. Repáralo y reinicia el servidor MCP."
-        ));
+        return Err(global(format!(
+            "No se envía nada: {e}. Sin leerlo no se sabe a quién está permitido escribir. Repáralo."
+        )));
     }
-    if assistant::is_opted_out(&ctx.data_dir.join("wa-optout.json"), to).map_err(|e| {
-        format!(
+    let unreadable = |e: String| {
+        global(format!(
             "No se envía nada: {e}. Repáralo para no escribir a quien pidió no recibir mensajes."
-        )
-    })? {
-        return Err(format!(
+        ))
+    };
+    let cards = clients::load(&ctx.clients_file()).map_err(unreadable)?;
+    let names = clients::aliases(&cards, to);
+    let optout = assistant::load_optout(&ctx.optout_file()).map_err(unreadable)?;
+    if optout
+        .iter()
+        .any(|x| names.iter().any(|n| assistant::same_contact(x, n)))
+    {
+        return Err(person(format!(
             "El contacto {to} está en la lista de opt-out: no se le envían mensajes (revisa wa_optout_list)."
-        ));
+        )));
     }
-    let key = contact_key(to);
-    if !allowlist_match(&ctx.cfg.allowlist, &key) {
-        return Err(format!(
+    if !names
+        .iter()
+        .any(|n| allowlist_match(&ctx.cfg.allowlist, &contact_key(n)))
+    {
+        return Err(person(format!(
             "El contacto {to} no está en la lista blanca (wa-config.json → allowlist)."
-        ));
+        )));
     }
     let now = DateTime::now();
     let today = now.local_day_key();
-    let st = ctx
-        .state
-        .lock()
-        .map_err(|_| "Estado bloqueado".to_string())?;
-    if let Some(rec) = st.contacts.get(&key) {
-        if rec.last_at > 0 {
-            let hours = (state::now_ms().saturating_sub(rec.last_at)) as f64 / 3_600_000.0;
-            if hours < ctx.cfg.cooldown_hours_per_contact {
-                return Err(format!(
-                    "Cooldown activo para {to}: espera {:.1} h más (o usa dryRun).",
-                    ctx.cfg.cooldown_hours_per_contact - hours
-                ));
-            }
+    let (last_at, count) = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keys: Vec<String> = names.iter().map(|n| contact_key(n)).collect();
+        keys.sort();
+        keys.dedup();
+        keys.iter()
+            .filter_map(|k| st.contacts.get(k))
+            .fold((0, 0), |(last, n), r| {
+                let sent = if r.day == today { r.count as i64 } else { 0 };
+                (r.last_at.max(last), n + sent)
+            })
+    };
+    if last_at > 0 && !is_reply {
+        let hours = (state::now_ms().saturating_sub(last_at)) as f64 / 3_600_000.0;
+        if hours < ctx.cfg.cooldown_hours_per_contact {
+            return Err(person(format!(
+                "Cooldown activo para {to}: espera {:.1} h más (o usa dryRun).",
+                ctx.cfg.cooldown_hours_per_contact - hours
+            )));
         }
-        if rec.day == today && rec.count as i64 >= ctx.cfg.daily_limit_per_contact {
-            return Err(format!(
-                "Límite diario alcanzado para {to} ({} mensajes hoy).",
-                ctx.cfg.daily_limit_per_contact
-            ));
-        }
+    }
+    if count >= ctx.cfg.daily_limit_per_contact {
+        return Err(person(format!(
+            "Límite diario alcanzado para {to} ({} mensajes hoy).",
+            ctx.cfg.daily_limit_per_contact
+        )));
     }
     if ctx.cfg.quiet_hours.enabled {
         let mins = now.minutes_of_day();
@@ -309,19 +376,71 @@ fn check_policy(ctx: &Ctx, to: &str) -> Result<(), String> {
             mins >= start || mins < end
         };
         if in_quiet {
-            return Err(format!(
+            return Err(global(format!(
                 "Horario de silencio activo ({}:00–{}:00). Intenta más tarde.",
                 ctx.cfg.quiet_hours.start, ctx.cfg.quiet_hours.end
-            ));
+            )));
         }
     }
     Ok(())
 }
 
+/// Lo que habría que saber antes del envío real, para añadirlo a un dryRun correcto.
+fn dry_run_notes(ctx: &Ctx, to: &str, is_reply: bool) -> String {
+    let mut out = String::new();
+    if let Err(b) = check_policy(ctx, to, is_reply) {
+        out.push_str(&format!("\nAviso: el envío real se bloquearía: {}", b.text));
+    }
+    let has_number = |s: &String| s.chars().filter(char::is_ascii_digit).count() >= 8;
+    let known = clients::load(&ctx.clients_file())
+        .map(|c| clients::aliases(&c, to).iter().any(has_number))
+        .unwrap_or(false);
+    if !known
+        && assistant::load_optout(&ctx.optout_file())
+            .map(|l| l.iter().any(has_number))
+            .unwrap_or(false)
+    {
+        out.push_str(&format!(
+            "\nAviso: no se conoce el número de {to} y en la lista de «no contactar» hay números sin nombre. Únelos con wa_client_save o waweb_export_contacts."
+        ));
+    }
+    out
+}
+
+/// ¿El archivo se puede enviar? Existe, no supera `max_bytes` y está en una carpeta permitida.
+pub(crate) fn check_file(ctx: &Ctx, path: &str, max_bytes: u64) -> Result<(), String> {
+    if util::is_forbidden_path(path) {
+        return Err("Las rutas UNC o de dispositivo (\\\\servidor, //servidor, \\\\?\\, \\\\.\\) no están permitidas.".to_string());
+    }
+    util::valid_file_path(path, max_bytes)?;
+    let Some(roots) = config::file_roots(&ctx.cfg) else {
+        return Ok(());
+    };
+    let real = std::path::Path::new(path)
+        .canonicalize()
+        .map_err(|e| format!("No se pudo leer {path}: {e}"))?;
+    let inside = |p: &std::path::Path| {
+        // Windows no distingue mayúsculas; `starts_with` compara carpetas completas.
+        let low = |p: &std::path::Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        low(&real).starts_with(low(p))
+    };
+    if roots
+        .iter()
+        .any(|r| r.canonicalize().map(|r| inside(&r)).unwrap_or(false))
+    {
+        return Ok(());
+    }
+    let list: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+    Err(format!(
+        "La ruta debe estar dentro de una carpeta permitida: {}. Puedes añadir otras en wa-config.json → allowedRoots.",
+        list.join(", ")
+    ))
+}
+
 /// — Requires: solo tras un envío real ya ejecutado (lo llama `dispatch`).
 /// — Ensures: el contacto queda con `count >= 1` para hoy y `last_at` reciente,
 /// que es justo lo que `check_policy` usa para cooldown/límite diario.
-fn register_send(ctx: &Ctx, to: &str) {
+pub(crate) fn register_send(ctx: &Ctx, to: &str) {
     let key = contact_key(to);
     let today = DateTime::now().local_day_key();
     if let Ok(mut st) = ctx.state.lock() {
@@ -338,7 +457,7 @@ fn register_send(ctx: &Ctx, to: &str) {
     }
 }
 
-fn throttle(ctx: &Ctx) {
+pub(crate) fn throttle(ctx: &Ctx) {
     let last = ctx.state.lock().map(|s| s.last_send_at).unwrap_or(0);
     let now = state::now_ms();
     let elapsed = now.saturating_sub(last);
@@ -357,6 +476,23 @@ const IDEM_OK_MS: u64 = 24 * 3600 * 1000;
 const IDEM_ERR_MS: u64 = 10 * 60 * 1000;
 const IDEM_PENDING_MS: u64 = 5 * 60 * 1000;
 
+/// ¿El error deja la duda de si el mensaje salió? Entonces cuenta como enviado.
+pub(crate) fn maybe_sent(text: &str) -> bool {
+    text.contains(uia_app::MAYBE_SENT_PREFIX)
+}
+
+/// Cuánto vale un resultado guardado: un fallo claro se puede repetir pronto; un envío, o
+/// algo que pudo enviarse, no.
+fn idem_ttl(e: &IdemEntry) -> u64 {
+    if e.pending {
+        IDEM_PENDING_MS
+    } else if e.is_error && !maybe_sent(&e.text) {
+        IDEM_ERR_MS
+    } else {
+        IDEM_OK_MS
+    }
+}
+
 /// — Ensures: clave vacía → `None`; si devuelve `Some`, la entrada está dentro
 /// de su TTL (pendiente 5 min, error 10 min, éxito 24 h) y no debe reenviarse.
 fn idem_lookup(ctx: &Ctx, key: &str) -> Option<IdemEntry> {
@@ -365,13 +501,7 @@ fn idem_lookup(ctx: &Ctx, key: &str) -> Option<IdemEntry> {
     }
     let st = ctx.state.lock().ok()?;
     let e = st.idem.get(key)?.clone();
-    let ttl = if e.pending {
-        IDEM_PENDING_MS
-    } else if e.is_error {
-        IDEM_ERR_MS
-    } else {
-        IDEM_OK_MS
-    };
+    let ttl = idem_ttl(&e);
     if state::now_ms().saturating_sub(e.ts) < ttl {
         debug_assert!(state::now_ms().saturating_sub(e.ts) < ttl);
         Some(e)
@@ -425,13 +555,7 @@ fn idem_store(ctx: &Ctx, key: &str, out: &ToolOut) {
             .idem
             .iter()
             .filter(|(_, e)| {
-                let ttl = if e.pending {
-                    IDEM_PENDING_MS
-                } else if e.is_error {
-                    IDEM_ERR_MS
-                } else {
-                    IDEM_OK_MS
-                };
+                let ttl = idem_ttl(e);
                 now.saturating_sub(e.ts) >= ttl
             })
             .map(|(k, _)| k.clone())
@@ -455,7 +579,8 @@ fn idem_store(ctx: &Ctx, key: &str, out: &ToolOut) {
 
 static AUDIT_LOCK: Mutex<()> = Mutex::new(());
 
-fn audit(ctx: &Ctx, entry: Value) {
+/// Registra una acción. Devuelve un aviso si no se pudo guardar completa.
+fn audit(ctx: &Ctx, entry: Value) -> Option<String> {
     use std::io::Write;
     let _guard = AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = ctx.data_dir.clone();
@@ -475,37 +600,31 @@ fn audit(ctx: &Ctx, entry: Value) {
     let mut obj = entry;
     // privacyMode (#63): nunca dejar el número completo del contacto en disco.
     if ctx.cfg.privacy_mode {
-        if let Some(o) = obj.as_object_mut() {
-            for field in ["to", "target"] {
-                if let Some(contact) = o.get(field).and_then(Value::as_str) {
-                    let masked = util::mask_contact(contact);
-                    o.insert(field.to_string(), json!(masked));
-                }
-            }
-        }
+        assistant::private_entry(&mut obj);
     }
     if let Some(o) = obj.as_object_mut() {
         o.insert("ts".to_string(), json!(DateTime::now().to_iso_utc()));
     }
-    if let Ok(line) = serde_json::to_string(&obj) {
-        // audit.encrypt: cada línea va cifrada con DPAPI del usuario (base64).
-        // Si el cifrado falla, no se escribe nada en claro.
-        let line = if ctx.cfg.audit.encrypt {
-            match crate::audit_crypto::encrypt_line(&line) {
-                Ok(enc) => enc,
-                Err(_) => return,
-            }
-        } else {
-            line
-        };
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&file)
-        {
-            let _ = writeln!(f, "{}", line);
-        }
+    let mut line = obj.to_string();
+    let mut warning = None;
+    // audit.encrypt: cada línea va cifrada con DPAPI del usuario (base64). Si el cifrado
+    // falla no se escribe nada en claro, pero queda constancia de que hubo una acción.
+    if ctx.cfg.audit.encrypt {
+        line = crate::audit_crypto::encrypt_line(&line).unwrap_or_else(|e| {
+            warning = Some(format!("no se pudo cifrar la auditoría ({e})"));
+            json!({ "ts": obj["ts"], "tool": obj["tool"], "sinCifrar": "entrada omitida: falló el cifrado" })
+                .to_string()
+        });
     }
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| writeln!(f, "{line}"));
+    if let Err(e) = written {
+        warning = Some(format!("no se pudo escribir la auditoría ({e})"));
+    }
+    warning
 }
 
 // --- Ejecutores ---
@@ -543,12 +662,7 @@ fn exclusive<T>(
         std::thread::sleep(Duration::from_millis(100));
     }
     // Pudo cancelarse mientras esperaba su turno: que no envíe a destiempo.
-    let is_cancelled = ctx
-        .cancelled
-        .lock()
-        .map(|set| set.contains(key))
-        .unwrap_or(false);
-    if is_cancelled {
+    if ctx.is_cancelled(key) {
         return Err("Petición cancelada antes de ejecutarse.".to_string());
     }
     f()
@@ -562,7 +676,13 @@ fn run_wa(ctx: &Ctx, args: &[&str], key: &str) -> Result<String, String> {
 
 fn run_uia(ctx: &Ctx, args: &[&str], key: &str) -> Result<String, String> {
     exclusive(ctx, &ctx.app_lock, "wa-app.lock", key, || {
-        (ctx.runner_uia)(args, key)
+        let (cancelled, id) = (ctx.cancelled.clone(), key.to_string());
+        let is_cancelled = move || cancelled.lock().map(|c| c.contains(&id)).unwrap_or(false);
+        op::run(
+            Duration::from_millis(ctx.cfg.timeouts.app_ms),
+            Box::new(is_cancelled),
+            || (ctx.runner_uia)(args, key),
+        )
     })
 }
 
@@ -620,59 +740,266 @@ fn uia_run(args: &[&str]) -> Result<String, String> {
             let to = args.get(1).ok_or("Falta el contacto.")?;
             let text = args.get(2).ok_or("Falta el texto.")?;
             let dry = args.get(3).copied() == Some("dry");
-            app.reply(to, text, dry)
+            app.reply(to, text, args.get(4).copied().unwrap_or(""), dry)
         }
         "forward" => {
             let to = args.get(1).ok_or("Falta el contacto.")?;
             let target = args.get(2).ok_or("Falta el chat destino.")?;
             let dry = args.get(3).copied() == Some("dry");
-            app.forward(to, target, dry)
+            app.forward(to, target, args.get(4).copied().unwrap_or(""), dry)
         }
         "delete" => {
             let to = args.get(1).ok_or("Falta el contacto.")?;
             let dry = args.get(2).copied() == Some("dry");
-            app.delete_message(to, dry)
+            app.delete_message(to, args.get(3).copied().unwrap_or(""), dry)
         }
+        "rawchats" => app.raw_chats(),
+        "snapshot" => app.snapshot(),
         op => Err(format!("Operación UIA desconocida: {op}")),
     }
 }
 
-/// Envío de texto por la app: UIA nativa primero y PowerShell de respaldo.
-/// Un error que pudo haber enviado ya no se reintenta por la otra vía.
-fn app_send(ctx: &Ctx, to: &str, text: &str, dry: bool, key: &str) -> ToolOut {
+/// Envía texto por la app: UIA nativa y, si no pudo ni empezar, PowerShell.
+pub(crate) fn app_send(ctx: &Ctx, to: &str, text: &str, dry: bool, key: &str) -> ToolOut {
     let mut argv = vec!["send", "-To", to, "-Text", text];
     if dry {
         argv.push("-DryRun");
     }
+    let mode = if dry { "dry" } else { "real" };
     if !ctx.force_ps {
-        let mode = if dry { "dry" } else { "real" };
         match run_uia(ctx, &["send", to, text, mode], key) {
             Ok(t) => return ToolOut::ok(t),
-            // El mensaje pudo salir: no reenviar por la otra vía.
-            Err(e) if e.starts_with(uia_app::MAYBE_SENT_PREFIX) => return ToolOut::err(e),
+            Err(e) if no_fallback(&e) => return ToolOut::err(e),
             Err(_) => {}
         }
     }
     ToolOut::from_result(run_wa(ctx, &argv, key))
 }
 
-/// Ejecuta la vía nativa y, si falla antes de completar, cae a PowerShell.
-fn native_or_ps(ctx: &Ctx, uia_args: &[&str], wa_args: &[&str], key: &str) -> ToolOut {
+/// Envía un archivo por la app, con pie opcional.
+pub(crate) fn app_send_file(
+    ctx: &Ctx,
+    to: &str,
+    path: &str,
+    caption: &str,
+    dry: bool,
+    key: &str,
+) -> ToolOut {
+    let mut argv = vec!["file", "-To", to, "-Path", path, "-Caption", caption];
+    if dry {
+        argv.push("-DryRun");
+    }
+    ToolOut::from_result(run_wa(ctx, &argv, key))
+}
+
+/// ¿Hay que quedarse con este error en vez de probar por PowerShell? Sí cuando el mensaje
+/// pudo salir, cuando se canceló o cuando ya se agotó el plazo.
+fn no_fallback(e: &str) -> bool {
+    maybe_sent(e) || op::stopped(e) || e.contains("antes de ejecutarse")
+}
+
+/// Marca como dudoso un envío cortado a medias: no se sabe si llegó a salir.
+pub(crate) fn settle_doubt(ctx: &Ctx, out: ToolOut, key: &str) -> ToolOut {
+    if !out.is_error || no_fallback(&out.text) {
+        return out;
+    }
+    if ctx.is_cancelled(key) || out.text.contains("el proceso tardó demasiado") {
+        return ToolOut::err(format!("{} {}", uia_app::MAYBE_SENT_PREFIX, out.text));
+    }
+    out
+}
+
+/// ¿Se escribió a esta persona (por cualquiera de sus nombres) hace menos de `ms`?
+pub(crate) fn sent_within(ctx: &Ctx, to: &str, ms: u64) -> bool {
+    let names = clients::load(&ctx.clients_file())
+        .map(|c| clients::aliases(&c, to))
+        .unwrap_or_else(|_| vec![to.to_string()]);
+    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    names
+        .iter()
+        .filter_map(|n| st.contacts.get(&contact_key(n)))
+        .any(|r| r.last_at > 0 && state::now_ms().saturating_sub(r.last_at) < ms)
+}
+
+/// Lee un chat de la app: texto y mensajes por campos.
+pub(crate) fn read_messages(
+    ctx: &Ctx,
+    to: &str,
+    last: usize,
+    scroll: usize,
+    key: &str,
+) -> Result<(String, Vec<Msg>), String> {
+    let (n, sc) = (last.to_string(), scroll.to_string());
+    let mut argv = vec!["read", "-To", to, "-Last", n.as_str()];
+    if scroll > 0 {
+        argv.extend(["-Scroll", sc.as_str()]);
+    }
     if !ctx.force_ps {
-        match run_uia(ctx, uia_args, key) {
-            Ok(t) => return ToolOut::ok(t),
-            Err(e) if e.starts_with(uia_app::MAYBE_SENT_PREFIX) => return ToolOut::err(e),
-            Err(uia_err) => {
-                return match run_wa(ctx, wa_args, key) {
-                    Ok(t) => ToolOut::ok(format!(
-                        "{t}\n(Aviso: UIA nativa falló ({uia_err}); se usó PowerShell.)"
-                    )),
-                    Err(ps_err) => ToolOut::err(format!("UIA: {uia_err}\nPowerShell: {ps_err}")),
-                }
-            }
+        match run_uia(ctx, &["read", to, n.as_str(), sc.as_str()], key) {
+            Ok(t) => return Ok(messages::split_output(&t)),
+            Err(e) if no_fallback(&e) => return Err(e),
+            Err(_) => {}
         }
     }
-    ToolOut::from_result(run_wa(ctx, wa_args, key))
+    run_wa(ctx, &argv, key).map(|t| messages::split_output(&t))
+}
+
+/// Respuesta de una lectura: aplica `sinceLast`, añade los mensajes por campos y avisa si
+/// alguien pide no recibir más.
+fn chat_output(
+    ctx: &Ctx,
+    a: &Value,
+    to: &str,
+    channel: &str,
+    text: String,
+    mut msgs: Vec<Msg>,
+    render: impl Fn(&str) -> String,
+) -> ToolOut {
+    let mut body = text;
+    if a.get("sinceLast").and_then(Value::as_bool) == Some(true) {
+        let marks = ctx.data_dir.join("wa-read-marks.json");
+        let id = format!("{channel}:{}", contact_key(to));
+        match messages::since_last(&marks, &id, &msgs) {
+            Ok((fresh, known)) => {
+                if known {
+                    msgs = fresh;
+                    body = if msgs.is_empty() {
+                        "(nada nuevo desde la última lectura)".to_string()
+                    } else {
+                        let lines: Vec<&str> = msgs.iter().map(|m| m.texto.as_str()).collect();
+                        lines.join("\n")
+                    };
+                } else {
+                    body.push_str("\n(sin lectura anterior a la vista: se devuelve todo; sube con scroll o last si falta algo)");
+                }
+            }
+            Err(e) => return ToolOut::err(e),
+        }
+    }
+    let mut extra = json!({ "mensajes": msgs });
+    let mut text = render(&body);
+    if let Some(notice) = messages::stop_notice(&msgs, to) {
+        text.push_str(&format!("\n(Aviso: {notice})"));
+        extra["pideBaja"] = json!(true);
+    }
+    let mut out = ToolOut::ok(text);
+    out.extra = Some(extra);
+    out
+}
+
+/// Prueba paso a paso lo que hace falta para enviar, sin enviar nada.
+fn diagnose(ctx: &Ctx, to: &str, key: &str) -> ToolOut {
+    if to.is_empty() || to.starts_with('-') {
+        return ToolOut::err("Falta \"to\": un chat de confianza con el que ensayar.");
+    }
+    let mut steps = Vec::new();
+    let mut ok = true;
+    let mut note = |step: &str, r: Result<String, String>| {
+        ok &= r.is_ok();
+        let (good, text) = match r {
+            Ok(t) => (true, t),
+            Err(e) => (false, e),
+        };
+        steps
+            .push(json!({ "paso": step, "ok": good, "detalle": util::truncate(text.trim(), 300) }));
+        good
+    };
+    let native = |args: &[&str]| run_uia(ctx, args, key);
+    if note("ventana de WhatsApp", native(&["status"])) {
+        note(
+            "piezas de la pantalla",
+            ui_changes(ctx, false, key).and_then(|v| {
+                let missing = v["faltan"].as_array().map(Vec::len).unwrap_or(0);
+                if missing == 0 {
+                    Ok("todas a la vista".to_string())
+                } else {
+                    Err(format!("no se ven: {}", v["faltan"]))
+                }
+            }),
+        );
+        note("buscar el chat", native(&["search", to]));
+        if note("abrir el chat", native(&["open", to])) {
+            note(
+                "leer mensajes",
+                read_messages(ctx, to, 5, 0, key)
+                    .map(|(_, m)| format!("{} mensaje(s) a la vista", m.len())),
+            );
+            note(
+                "ensayar un envío (se borra)",
+                native(&["send", to, "Prueba de diagnóstico", "dry"]),
+            );
+        }
+    }
+    note(
+        "reglas de envío",
+        check_policy(ctx, to, false)
+            .map(|_| "permitido".to_string())
+            .map_err(|b| b.text),
+    );
+    note("respaldo de PowerShell", run_wa(ctx, &["status"], key));
+    let v = json!({ "ok": ok, "pasos": steps, "nota": "No se ha enviado nada." });
+    let text = serde_json::to_string_pretty(&v).unwrap_or_default();
+    if ok {
+        ToolOut::ok(text)
+    } else {
+        ToolOut {
+            is_error: true,
+            text,
+            code: Some("WA_HEALTH_DEGRADED".to_string()),
+            extra: None,
+        }
+    }
+}
+
+/// Compara la estructura de la ventana con la guardada. Guarda la primera que ve y, con
+/// `save`, la actual.
+fn ui_changes(ctx: &Ctx, save: bool, key: &str) -> Result<Value, String> {
+    let now: Value = serde_json::from_str(&run_uia(ctx, &["snapshot"], key)?)
+        .map_err(|e| format!("Instantánea ilegible: {e}"))?;
+    let file = ctx.data_dir.join("wa-ui-snapshot.json");
+    let before = assistant::load_json_object(&file).ok().map(|m| json!(m));
+    let mut out = assistant::compare_snapshots(before.as_ref(), &now);
+    if save || before.is_none() {
+        let mut saved = now;
+        saved["fecha"] = json!(DateTime::now().to_iso_utc());
+        assistant::save_json(&file, &saved)?;
+        out["guardada"] = json!(true);
+    }
+    Ok(out)
+}
+
+/// Solo UIA nativa: operaciones en las que wa.ps1 no comprueba lo suficiente.
+fn native_only(ctx: &Ctx, tool: &str, args: &[&str], key: &str) -> ToolOut {
+    if ctx.force_ps {
+        return ToolOut::err(format!("{tool} requiere UIA nativa (quita WA_FORCE_PS)."));
+    }
+    // Sin texto que buscar (último argumento vacío) la operación usa el último mensaje.
+    let args = args.strip_suffix(&[""]).unwrap_or(args);
+    ToolOut::from_result(run_uia(ctx, args, key))
+}
+
+/// Ejecuta la operación nativa y, si falla, su equivalente de PowerShell.
+fn native_or_ps_result(
+    ctx: &Ctx,
+    uia_args: &[&str],
+    wa_args: &[&str],
+    key: &str,
+) -> Result<String, String> {
+    if ctx.force_ps {
+        return run_wa(ctx, wa_args, key);
+    }
+    let uia_err = match run_uia(ctx, uia_args, key) {
+        Ok(t) => return Ok(t),
+        Err(e) if no_fallback(&e) => return Err(e),
+        Err(e) => e,
+    };
+    run_wa(ctx, wa_args, key)
+        .map(|t| format!("{t}\n(Aviso: UIA nativa falló ({uia_err}); se usó PowerShell.)"))
+        .map_err(|ps_err| format!("UIA: {uia_err}\nPowerShell: {ps_err}"))
+}
+
+fn native_or_ps(ctx: &Ctx, uia_args: &[&str], wa_args: &[&str], key: &str) -> ToolOut {
+    ToolOut::from_result(native_or_ps_result(ctx, uia_args, wa_args, key))
 }
 
 fn strip_console(out: String) -> String {
@@ -751,29 +1078,6 @@ console.log(JSON.stringify(res, null, 1));
 "#
 }
 
-fn script_read_chat(to: &str, n: i64, concise: bool) -> String {
-    let render = if concise {
-        "console.log(msgs.map(m => m.texto).filter(t => t).join('\\n'));"
-    } else {
-        "console.log(JSON.stringify(msgs, null, 1));"
-    };
-    format!(
-        "{}{}",
-        web::js_open_chat(to),
-        format_args!(
-            r#"
-if (page.waitForTimeout) {{ await page.waitForTimeout(900); }} else {{ await page.evaluate(() => new Promise(r => setTimeout(r, 900))); }}
-const msgs = await page.evaluate((n) => {{
-  const els = [...document.querySelectorAll('#main .copyable-text')];
-  return els.map(e => ({{ pre: e.getAttribute('data-pre-plain-text') || '', texto: (e.innerText || '').replace(/\n+/g, ' ').trim().slice(0, 500) }})).slice(-n);
-}}, {0});
-{1}
-"#,
-            n, render
-        )
-    )
-}
-
 fn script_send_text(to: &str, text: &str, dry: bool) -> String {
     let text_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
     let final_step = if dry {
@@ -782,21 +1086,21 @@ fn script_send_text(to: &str, text: &str, dry: bool) -> String {
         format!(
             r#"await page.keyboard.press('Enter');
 await page.evaluate(() => new Promise(r => setTimeout(r, 900)));
-const verified = await page.evaluate((t) => (document.querySelector('#main')?.innerText || '').includes(t), {text_json});
-if (!verified) throw new Error('Enviado pero no se pudo verificar el mensaje en pantalla');
+if (!(await __shows({text_json}))) throw new Error('[pudo enviarse] Enviado pero no se pudo verificar el mensaje en pantalla');
 console.log('Mensaje enviado y verificado a ' + {to_json});"#,
             text_json = text_json,
             to_json = serde_json::to_string(to).unwrap_or_default()
         )
     };
     format!(
-        "{}{}",
+        "{}{}{}",
+        web::js_prelude(),
         web::js_open_chat(to),
         format_args!(
             r#"
 const compose = page.locator('footer [contenteditable="true"], footer [role="textbox"]').first();
 await compose.click();
-await page.keyboard.insertText({0});
+await __type({0});
 {1}
 "#,
             text_json, final_step
@@ -857,6 +1161,12 @@ fn app_read_output(text: &str, to: &str, last: i64, fmt: ResponseFormat) -> Stri
 // --- Despacho ---
 
 pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
+    ctx.cfg.refresh();
+    if ctx.cfg.read_only && crate::tools::changes_something(name) {
+        return ToolOut::err(format!(
+            "{name} no está disponible: el servidor está en modo de solo lectura (readOnly / --read-only)."
+        ));
+    }
     let to = a
         .get("to")
         .and_then(Value::as_str)
@@ -923,7 +1233,15 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
     if matches!(name, "wa_search_in_chat" | "waweb_search_messages") && query.trim().is_empty() {
         return ToolOut::err("Falta el parámetro \"query\" (string no vacío). Ejemplo: {\"to\": \"@contacto\", \"query\": \"factura\"}");
     }
-    if name == "wa_delete_message" && a.get("confirmDelete").and_then(Value::as_bool) != Some(true)
+    if name == "wa_delete_message"
+        && ctx.cfg.no_send
+        && a.get("dryRun").and_then(Value::as_bool) != Some(true)
+    {
+        return ToolOut::err("Borrado bloqueado por --no-send / WA_NO_SEND=1. Usa dryRun:true.");
+    }
+    if name == "wa_delete_message"
+        && a.get("dryRun").and_then(Value::as_bool) != Some(true)
+        && a.get("confirmDelete").and_then(Value::as_bool) != Some(true)
     {
         return ToolOut::err(
             "Falta el parámetro \"confirmDelete\": true (borrar un mensaje es irreversible).",
@@ -934,37 +1252,13 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         if file_path.trim().is_empty() {
             return ToolOut::err("Falta el parámetro \"path\" (ruta absoluta del archivo).");
         }
-        if util::is_forbidden_path(file_path) {
-            return ToolOut::err("Las rutas UNC o de dispositivo (\\\\servidor, //servidor, \\\\?\\, \\\\.\\) no están permitidas.");
-        }
         let max_bytes = if name == "waweb_send_file" {
             ctx.cfg.waweb_max_file_bytes
         } else {
             100 * 1024 * 1024
         };
-        if let Err(e) = util::valid_file_path(file_path, max_bytes) {
+        if let Err(e) = check_file(ctx, file_path, max_bytes) {
             return ToolOut::err(e);
-        }
-        if !ctx.cfg.allowed_roots.is_empty() {
-            let abs = std::path::Path::new(file_path)
-                .canonicalize()
-                .map(|p| p.to_string_lossy().to_lowercase())
-                .unwrap_or_else(|_| file_path.to_lowercase());
-            let ok = ctx.cfg.allowed_roots.iter().any(|r| {
-                let rr = std::path::Path::new(r)
-                    .canonicalize()
-                    .map(|p| p.to_string_lossy().to_lowercase())
-                    .unwrap_or_else(|_| r.to_lowercase());
-                abs == rr
-                    || abs.starts_with(&(rr.clone() + std::path::MAIN_SEPARATOR_STR))
-                    || abs.starts_with(&(rr + "/"))
-            });
-            if !ok {
-                return ToolOut::err(format!(
-                    "La ruta debe estar dentro de una raíz permitida: {}",
-                    ctx.cfg.allowed_roots.join(", ")
-                ));
-            }
         }
     }
 
@@ -997,9 +1291,6 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         if !dry && !confirm {
             return ToolOut::err("Envío bloqueado: pasa dryRun:true para revisar sin enviar, o confirm:true para enviar de verdad.");
         }
-        if !dry && ctx.cfg.no_send {
-            return ToolOut::err("Envío real bloqueado por --no-send / WA_NO_SEND=1. Usa dryRun:true para revisar sin enviar.");
-        }
         if let Some(e) = idem_lookup(ctx, idem_key) {
             let msg = if e.pending {
                 format!(
@@ -1020,9 +1311,11 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         }
     }
     let real_send = is_send && !dry;
+    let wanted = a.get("match").and_then(Value::as_str).unwrap_or("").trim();
+    let is_reply = matches!(name, "wa_reply" | "waweb_reply");
     if real_send {
-        if let Err(e) = check_policy(ctx, recipient) {
-            return ToolOut::err(e);
+        if let Err(b) = check_policy(ctx, recipient, is_reply) {
+            return ToolOut::err(b.text);
         }
         idem_reserve(ctx, idem_key);
         throttle(ctx);
@@ -1120,27 +1413,13 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         }
         "wa_read_chat" => {
             let last = util::clamp_int(a.get("last").and_then(Value::as_i64), 1, 50, 12);
-            let n = last.to_string();
             let scroll = util::clamp_int(a.get("scroll").and_then(Value::as_i64), 0, 50, 0);
-            let sc = scroll.to_string();
             let fmt = response_format(a, ResponseFormat::Concise);
-            let mut argv = vec!["read", "-To", to.as_str(), "-Last", n.as_str()];
-            if scroll > 0 {
-                argv.push("-Scroll");
-                argv.push(sc.as_str());
-            }
-            // UIA nativa primero (incluido scroll); PowerShell de respaldo.
-            let native = if ctx.force_ps {
-                None
-            } else {
-                run_uia(ctx, &["read", to.as_str(), n.as_str(), sc.as_str()], key).ok()
-            };
-            match native {
-                Some(text) => ToolOut::ok(app_read_output(&text, &to, last, fmt)),
-                None => match run_wa(ctx, &argv, key) {
-                    Ok(text) => ToolOut::ok(app_read_output(&text, &to, last, fmt)),
-                    Err(e) => ToolOut::err(e),
-                },
+            match read_messages(ctx, &to, last as usize, scroll as usize, key) {
+                Ok((text, msgs)) => chat_output(ctx, a, &to, "app", text, msgs, |body| {
+                    app_read_output(body, &to, last, fmt)
+                }),
+                Err(e) => ToolOut::err(e),
             }
         }
         "wa_reply" => {
@@ -1149,39 +1428,29 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 argv.push("-DryRun");
             }
             let mode = if dry { "dry" } else { "real" };
-            native_or_ps(ctx, &["reply", to.as_str(), text, mode], &argv, key)
+            if wanted.is_empty() {
+                native_or_ps(ctx, &["reply", to.as_str(), text, mode], &argv, key)
+            } else {
+                // wa.ps1 solo sabe citar el último: sin respaldo.
+                native_only(ctx, name, &["reply", to.as_str(), text, mode, wanted], key)
+            }
         }
         "wa_forward" => {
             // Sin respaldo de PowerShell: solo la UIA nativa comprueba el destinatario.
-            if ctx.force_ps {
-                ToolOut::err("wa_forward requiere UIA nativa (quita WA_FORCE_PS).")
-            } else {
-                let mode = if dry { "dry" } else { "real" };
-                ToolOut::from_result(run_uia(
-                    ctx,
-                    &["forward", to.as_str(), target.as_str(), mode],
-                    key,
-                ))
-            }
+            let mode = if dry { "dry" } else { "real" };
+            native_only(
+                ctx,
+                name,
+                &["forward", to.as_str(), target.as_str(), mode, wanted],
+                key,
+            )
         }
         "wa_delete_message" => {
-            if dry {
-                // Un dryRun jamás debe caer a un borrado real por PowerShell.
-                if ctx.force_ps {
-                    ToolOut::err(
-                        "dryRun de wa_delete_message requiere UIA nativa (quita WA_FORCE_PS).",
-                    )
-                } else {
-                    ToolOut::from_result(run_uia(ctx, &["delete", to.as_str(), "dry"], key))
-                }
-            } else {
-                native_or_ps(
-                    ctx,
-                    &["delete", to.as_str(), "real"],
-                    &["delete", "-To", to.as_str(), "-ConfirmDelete"],
-                    key,
-                )
+            if !dry && wanted.is_empty() {
+                return ToolOut::err("Falta \"match\": haz antes dryRun:true, enseña al usuario qué mensaje se borraría y de quién es, y repite con parte de su texto en \"match\".");
             }
+            let mode = if dry { "dry" } else { "real" };
+            native_only(ctx, name, &["delete", to.as_str(), mode, wanted], key)
         }
         "wa_search_in_chat" => {
             let limit = util::clamp_int(a.get("limit").and_then(Value::as_i64), 1, 40, 20);
@@ -1222,19 +1491,7 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         "wa_send_text" => app_send(ctx, &to, text, dry, key),
         "wa_send_file" => {
             let caption = a.get("caption").and_then(Value::as_str).unwrap_or("");
-            let mut argv = vec![
-                "file",
-                "-To",
-                to.as_str(),
-                "-Path",
-                file_path,
-                "-Caption",
-                caption,
-            ];
-            if dry {
-                argv.push("-DryRun");
-            }
-            ToolOut::from_result(run_wa(ctx, &argv, key))
+            app_send_file(ctx, &to, file_path, caption, dry, key)
         }
         "wa_campaign_plan" => {
             let clients_val = a.get("clients").cloned().unwrap_or(Value::Null);
@@ -1280,11 +1537,22 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                     opts.quiet_hours.end = HourValue::Number(v);
                 }
             }
-            let st = campaign::load_state(&ctx.data_dir.join("campaign-state.json"));
-            let optout = match assistant::load_optout(&ctx.data_dir.join("wa-optout.json")) {
+            let state_file = ctx.data_dir.join("campaign-state.json");
+            let st = match campaign::load_state_checked(&state_file) {
+                Ok(st) => st,
+                Err(e) => return ToolOut::err(e),
+            };
+            let optout = match assistant::load_optout(&ctx.optout_file()) {
                 Ok(list) => list,
                 Err(e) => return ToolOut::err(e),
             };
+            let pairs: Vec<(String, String)> = clients
+                .iter()
+                .filter_map(|c| Some((c.name.clone()?, c.contact.clone()?)))
+                .collect();
+            if let Err(e) = clients::link(&ctx.clients_file(), &pairs) {
+                return ToolOut::err(e);
+            }
             for c in &mut clients {
                 let listed = [&c.contact, &c.name]
                     .into_iter()
@@ -1372,6 +1640,19 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                     if let Err(e) = std::fs::create_dir_all(&dir) {
                         return ToolOut::err(format!("No se pudo crear {}: {e}", dir.display()));
                     }
+                    assistant::purge_exports(&dir, ctx.cfg.exports_keep_days);
+                    let (file, body) = if ctx.cfg.exports_encrypt {
+                        match crate::audit_crypto::encrypt_line(&body) {
+                            Ok(enc) => (PathBuf::from(format!("{}.enc", file.display())), enc),
+                            Err(e) => {
+                                return ToolOut::err(format!(
+                                    "No se exportó nada: no se pudo cifrar ({e})."
+                                ))
+                            }
+                        }
+                    } else {
+                        (file, body)
+                    };
                     match std::fs::write(&file, body) {
                         Ok(_) => ToolOut::ok(format!(
                             "Chat exportado ({} mensajes, {}): {}",
@@ -1389,7 +1670,12 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         }
         "wa_contact_lookup" => match run_wa(ctx, &["search", "-To", query], key) {
             Ok(found) => {
-                let opted = assistant::is_opted_out(&ctx.data_dir.join("wa-optout.json"), query);
+                let opted = clients::load(&ctx.clients_file()).and_then(|cards| {
+                    let list = assistant::load_optout(&ctx.optout_file())?;
+                    Ok(clients::aliases(&cards, query)
+                        .iter()
+                        .any(|n| list.iter().any(|x| assistant::same_contact(x, n))))
+                });
                 let body = if found.trim().is_empty() {
                     "(sin coincidencias)".to_string()
                 } else {
@@ -1408,19 +1694,65 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         },
         "wa_optout_add" => {
             let contact = a.get("contact").and_then(Value::as_str).unwrap_or("");
-            match assistant::optout_add(&ctx.data_dir.join("wa-optout.json"), contact) {
+            match assistant::optout_add(&ctx.optout_file(), contact) {
                 Ok(v) => ToolOut::ok(serde_json::to_string_pretty(&v).unwrap_or_default()),
                 Err(e) => ToolOut::err(e),
             }
         }
         "wa_optout_list" => {
-            let list = match assistant::load_optout(&ctx.data_dir.join("wa-optout.json")) {
+            let list = match assistant::load_optout(&ctx.optout_file()) {
                 Ok(list) => list,
                 Err(e) => return ToolOut::err(e),
             };
             let v = json!({ "total": list.len(), "contacts": list });
             ToolOut::ok(serde_json::to_string_pretty(&v).unwrap_or_default())
         }
+        "wa_optout_remove" => {
+            let contact = a.get("contact").and_then(Value::as_str).unwrap_or("");
+            if contact.trim().is_empty() {
+                return ToolOut::err("Falta el parámetro \"contact\" (string no vacío).");
+            }
+            if !confirm {
+                return ToolOut::err("Quitar a alguien de «no contactar» exige confirm:true. Hazlo solo si esa persona pidió volver a recibir mensajes.");
+            }
+            match assistant::optout_remove(&ctx.optout_file(), contact) {
+                Ok(0) => ToolOut::err(format!("{contact} no está en la lista de «no contactar».")),
+                Ok(n) => ToolOut::ok(format!("{contact} ya puede recibir mensajes ({n} entrada(s) quitadas). Si también está apuntado con otro nombre o número, quítalo aparte.")),
+                Err(e) => ToolOut::err(e),
+            }
+        }
+        "wa_client_save" => {
+            let get = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("");
+            let tags = a.get("tags").and_then(Value::as_array).map(|t| {
+                t.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            });
+            let note = a.get("note").and_then(Value::as_str).map(str::to_string);
+            match clients::save(&ctx.clients_file(), get("name"), get("number"), tags, note) {
+                Ok(card) => ToolOut::ok(json!(card).to_string()),
+                Err(e) => ToolOut::err(e),
+            }
+        }
+        "wa_client_list" => match clients::load(&ctx.clients_file()) {
+            Ok(cards) => {
+                let tag = a.get("tag").and_then(Value::as_str).map(util::fold);
+                let hits: Vec<_> = cards
+                    .iter()
+                    .filter(|c| {
+                        query.is_empty() || uia_app::name_matches(&c.name, query) || c.is(query)
+                    })
+                    .filter(|c| {
+                        tag.as_ref()
+                            .map(|t| c.tags.iter().any(|x| util::fold(x) == *t))
+                            .unwrap_or(true)
+                    })
+                    .collect();
+                let v = json!({ "total": hits.len(), "clientes": hits });
+                ToolOut::ok(serde_json::to_string_pretty(&v).unwrap_or_default())
+            }
+            Err(e) => ToolOut::err(e),
+        },
         "wa_templates_save" => {
             let name = a.get("name").and_then(Value::as_str).unwrap_or("");
             let tpl_text = a.get("text").and_then(Value::as_str).unwrap_or("");
@@ -1445,12 +1777,17 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         },
         "wa_config_set" => {
             let cfg_key = a.get("key").and_then(Value::as_str).unwrap_or("");
+            if !assistant::config_key_is_open(cfg_key)
+                && !config::flag("WA_ALLOW_CONFIG", "--allow-config")
+            {
+                return ToolOut::err(format!(
+                    "\"{cfg_key}\" es un ajuste de seguridad y solo lo cambia el usuario: edita {} (se aplica sin reiniciar) o arranca el servidor con WA_ALLOW_CONFIG=1.",
+                    config::config_path().display()
+                ));
+            }
             let cfg_value = a.get("value").cloned().unwrap_or(Value::Null);
             match assistant::config_set(&crate::config::config_path(), cfg_key, cfg_value) {
-                Ok(v) => ToolOut::ok(format!(
-                    "{}\nNota: los cambios aplican al reiniciar el servidor MCP.",
-                    serde_json::to_string_pretty(&v).unwrap_or_default()
-                )),
+                Ok(v) => ToolOut::ok(serde_json::to_string_pretty(&v).unwrap_or_default()),
                 Err(e) => ToolOut::err(e),
             }
         }
@@ -1502,7 +1839,8 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
             }
         }
         "wa_unread_summary" => {
-            match run_wa(ctx, &["chats", "-Limit", "100", "-Offset", "0"], key) {
+            let raw = ["chats", "-Limit", "100", "-Offset", "0", "-Raw"];
+            match native_or_ps_result(ctx, &["rawchats"], &raw, key) {
                 Ok(chats_text) => ToolOut::ok(assistant::unread_summary_text(
                     &assistant::parse_unread_chats(&chats_text),
                 )),
@@ -1540,132 +1878,118 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
             }
         }
         "wa_campaign_send" => {
-            let items =
-                match campaign::parse_send_queue(&a.get("queue").cloned().unwrap_or(Value::Null)) {
-                    Ok(v) => v,
-                    Err(e) => return ToolOut::err(e),
-                };
-            if items.is_empty() {
-                return ToolOut::err(
-                    "La cola de campaña está vacía: planifica primero con wa_campaign_plan.",
-                );
-            }
             if !dry && !confirm {
                 return ToolOut::err(
                     "Envío bloqueado: pasa dryRun:true para revisar la cola sin enviar, o confirm:true para enviarla.",
                 );
             }
-            if !dry && ctx.cfg.no_send {
-                return ToolOut::err(
-                    "Envío real bloqueado por --no-send / WA_NO_SEND=1. Usa dryRun:true.",
-                );
+            campaign_run::send(ctx, a, dry, key)
+        }
+        "wa_campaign_control" => {
+            let get = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("");
+            ToolOut::from_result(campaign_run::set_control(
+                ctx,
+                get("campaignId"),
+                get("action"),
+            ))
+        }
+        "wa_campaign_report" => {
+            let id = a.get("campaignId").and_then(Value::as_str).unwrap_or("");
+            let replies = a.get("checkReplies").and_then(Value::as_bool) == Some(true);
+            ToolOut::from_result(
+                campaign_run::report(ctx, id, replies, key)
+                    .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default()),
+            )
+        }
+        "wa_message_status" => {
+            let wanted = a.get("match").and_then(Value::as_str).unwrap_or("");
+            match read_messages(ctx, &to, 50, 0, key) {
+                Ok((_, msgs)) => {
+                    let mine: Vec<&Msg> = msgs
+                        .iter()
+                        .filter(|m| m.autor.as_deref() == Some("yo"))
+                        .collect();
+                    let texts: Vec<&str> = mine.iter().map(|m| m.texto.as_str()).collect();
+                    match uia_app::pick_message(&texts, wanted) {
+                        Ok(i) => {
+                            let m = mine[i];
+                            let estado = m.estado.as_deref().unwrap_or(
+                                "sin confirmar (pendiente, o WhatsApp no muestra el estado)",
+                            );
+                            ToolOut::ok(
+                                json!({ "texto": m.texto, "hora": m.hora, "estado": estado })
+                                    .to_string(),
+                            )
+                        }
+                        Err(e) => ToolOut::err(format!(
+                            "{e} Solo se miran los mensajes propios a la vista."
+                        )),
+                    }
+                }
+                Err(e) => ToolOut::err(e),
             }
-            let batch =
-                campaign::batch_limit(a.get("maxBatch").and_then(Value::as_i64), items.len());
-            let max_wait_ms = util::clamp_int(
-                a.get("maxWaitSeconds").and_then(Value::as_i64),
-                0,
-                3600,
-                300,
-            ) * 1000;
-            let cooldown_days = a
-                .get("cooldownDays")
+        }
+        "wa_transcribe" => {
+            let path = a.get("path").and_then(Value::as_str).unwrap_or("");
+            if let Err(e) = check_file(ctx, path, 100 * 1024 * 1024) {
+                return ToolOut::err(e);
+            }
+            let Some(argv) = assistant::transcribe_command(&ctx.cfg.transcribe, path) else {
+                return ToolOut::err("No hay programa para transcribir. Instala uno (p. ej. whisper) y ponlo en wa-config.json → transcribe: [\"programa\", \"argumentos\", \"{file}\"]. El audio no sale de este PC salvo que ese programa lo envíe.");
+            };
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
+            ToolOut::from_result(runners::run(cmd, Duration::from_secs(600), key, &ctx.reg))
+        }
+        "wa_schedule_add" => {
+            let at = a.get("at").and_then(Value::as_str).unwrap_or("");
+            if to.is_empty() || to.starts_with('-') || text.trim().is_empty() {
+                return ToolOut::err("Faltan \"to\" y \"text\" (string no vacío).");
+            }
+            if !confirm {
+                return match schedule::parse_when(at, DateTime::now()) {
+                    Ok(when) => ToolOut::err(format!(
+                        "Sin programar: se enviaría a {to} el {}. Muéstraselo al usuario y repite con confirm:true.{}",
+                        when.to_iso_utc(),
+                        dry_run_notes(ctx, &to, false)
+                    )),
+                    Err(e) => ToolOut::err(e),
+                };
+            }
+            match schedule::add(&ctx.data_dir, &to, text, at) {
+                Ok(item) => ToolOut::ok(format!(
+                    "Programado {} para {} a las {} (UTC). Saldrá si este servidor está abierto a esa hora; al enviarlo se aplican los límites y exclusiones de ese momento.",
+                    item.id, item.to, item.at
+                )),
+                Err(e) => ToolOut::err(e),
+            }
+        }
+        "wa_schedule_list" => match schedule::list(&ctx.data_dir) {
+            Ok(items) => ToolOut::ok(serde_json::to_string_pretty(&items).unwrap_or_default()),
+            Err(e) => ToolOut::err(e),
+        },
+        "wa_schedule_cancel" => {
+            let id = a.get("id").and_then(Value::as_str).unwrap_or("");
+            ToolOut::from_result(
+                schedule::cancel(&ctx.data_dir, id)
+                    .map(|i| format!("Cancelado {} para {}.", i.id, i.to)),
+            )
+        }
+        "wa_diagnose" => diagnose(ctx, &to, key),
+        "wa_ui_snapshot" => {
+            let save = a.get("save").and_then(Value::as_bool) == Some(true);
+            match ui_changes(ctx, save, key) {
+                Ok(v) => ToolOut::ok(serde_json::to_string_pretty(&v).unwrap_or_default()),
+                Err(e) => ToolOut::err(e),
+            }
+        }
+        "waweb_unanswered" => {
+            let days = a
+                .get("days")
                 .and_then(Value::as_f64)
-                .map(|v| v.max(0.0))
-                .unwrap_or(30.0);
-            let max_per_day =
-                util::clamp_int(a.get("maxPerDay").and_then(Value::as_i64), 1, 10_000, 20);
-            let state_file = ctx.data_dir.join("campaign-state.json");
-            let mut cstate = campaign::load_state(&state_file);
-            let _guard = ctx.send_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut lines: Vec<String> = Vec::new();
-            let mut sent = 0usize;
-            let mut skipped = 0usize;
-            let mut failure: Option<String> = None;
-            for (i, item) in items.iter().take(batch).enumerate() {
-                let label = format!("{}/{} {}", i + 1, batch, item.contact);
-                if !dry {
-                    if campaign::state_is_opt_out(&cstate, &item.contact) {
-                        lines.push(format!("- {label}: omitido (opt-out)"));
-                        skipped += 1;
-                        continue;
-                    }
-                    if campaign::contact_in_cooldown(
-                        &cstate,
-                        &item.contact,
-                        DateTime::now(),
-                        cooldown_days,
-                    ) {
-                        lines.push(format!("- {label}: omitido (cooldown de campaña)"));
-                        skipped += 1;
-                        continue;
-                    }
-                    if campaign::remaining_today(&cstate, DateTime::now(), max_per_day) <= 0 {
-                        lines.push(format!(
-                            "- {label}: no enviado (límite diario de campaña alcanzado)"
-                        ));
-                        break;
-                    }
-                }
-                let wait = campaign::wait_ms(&item.scheduled_at, DateTime::now());
-                if wait > max_wait_ms {
-                    lines.push(format!(
-                        "- {label}: no enviado; programado para {} (espera {}s > máximo {}s)",
-                        item.scheduled_at,
-                        wait / 1000,
-                        max_wait_ms / 1000
-                    ));
-                    break;
-                }
-                if wait > 0 {
-                    std::thread::sleep(Duration::from_millis(wait as u64));
-                }
-                if !dry {
-                    if let Err(e) = check_policy(ctx, &item.contact) {
-                        lines.push(format!("- {label}: no enviado ({e})"));
-                        break;
-                    }
-                    throttle(ctx);
-                }
-                let out = app_send(ctx, &item.contact, &item.text, dry, key);
-                if out.is_error {
-                    lines.push(format!("- {label}: falló: {}", out.text));
-                    if !dry && out.text.contains(uia_app::MAYBE_SENT_PREFIX) {
-                        // El mensaje pudo salir: se registra para no reenviarlo.
-                        register_send(ctx, &item.contact);
-                        campaign::record_send(&mut cstate, &item.contact, DateTime::now());
-                        let _ = campaign::save_state(&state_file, &cstate);
-                    }
-                    failure = Some(out.text);
-                    break;
-                }
-                lines.push(format!(
-                    "- {label}: enviado{}",
-                    if dry { " (dryRun; no se registra)" } else { "" }
-                ));
-                sent += 1;
-                if !dry {
-                    register_send(ctx, &item.contact);
-                    campaign::record_send(&mut cstate, &item.contact, DateTime::now());
-                    if let Err(e) = campaign::save_state(&state_file, &cstate) {
-                        lines.push(format!(
-                            "- aviso: no se pudo guardar campaign-state.json: {e}"
-                        ));
-                    }
-                }
-            }
-            match failure {
-                Some(e) => ToolOut::err(format!(
-                    "Campaña detenida con progreso parcial ({sent} enviado(s), {skipped} omitido(s)): {e}\n{}",
-                    lines.join("\n")
-                )),
-                None => ToolOut::ok(format!(
-                    "Campaña procesada (lote {batch}/{}): {sent} enviado(s), {skipped} omitido(s){}:\n{}",
-                    items.len(),
-                    if dry { " [dryRun]" } else { "" },
-                    lines.join("\n")
-                )),
-            }
+                .unwrap_or(1.0)
+                .clamp(0.0, 365.0);
+            ToolOut::from_result(run_web(ctx, &web::script_unanswered(days), key))
         }
         "waweb_open" => match exclusive(ctx, &ctx.web_lock, "wa-web.lock", key, || {
             ensure_tab(ctx, key)
@@ -1675,13 +1999,31 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         },
         "waweb_list_chats" => ToolOut::from_result(run_web(ctx, script_list_chats(), key)),
         "waweb_read_chat" => {
-            let n = util::clamp_int(a.get("last").and_then(Value::as_i64), 1, 50, 12);
+            let n = util::clamp_int(a.get("last").and_then(Value::as_i64), 1, 200, 12);
             let fmt = response_format(a, ResponseFormat::Detailed);
-            ToolOut::from_result(run_web(
-                ctx,
-                &script_read_chat(&to, n, fmt == ResponseFormat::Concise),
-                key,
-            ))
+            let date = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("");
+            for k in ["since", "until"] {
+                if !date(k).is_empty()
+                    && (date(k).len() != 10 || DateTime::parse(date(k)).is_none())
+                {
+                    return ToolOut::err(format!("\"{k}\" debe ser una fecha AAAA-MM-DD."));
+                }
+            }
+            let script = web::script_read_chat(&to, n, date("since"), date("until"));
+            let raw = match run_web(ctx, &script, key) {
+                Ok(t) => t,
+                Err(e) => return ToolOut::err(e),
+            };
+            let Ok(msgs) = serde_json::from_str::<Vec<Msg>>(&raw) else {
+                return ToolOut::ok(raw).third_party();
+            };
+            let body = if fmt == ResponseFormat::Concise {
+                let lines: Vec<&str> = msgs.iter().map(|m| m.texto.as_str()).collect();
+                lines.join("\n")
+            } else {
+                serde_json::to_string_pretty(&msgs).unwrap_or_default()
+            };
+            chat_output(ctx, a, &to, "web", body, msgs, str::to_string)
         }
         "waweb_send_text" => {
             ToolOut::from_result(run_web(ctx, &script_send_text(&to, text, dry), key))
@@ -1767,6 +2109,16 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                         .into_iter()
                         .take(limit as usize)
                         .collect();
+                    let pairs: Vec<(String, String)> = rows
+                        .iter()
+                        .filter_map(|r| {
+                            let phone = r["phone"].as_str()?.split('@').next()?;
+                            Some((r["name"].as_str()?.to_string(), phone.to_string()))
+                        })
+                        .collect();
+                    if let Err(e) = clients::link(&ctx.clients_file(), &pairs) {
+                        return ToolOut::err(e);
+                    }
                     let dir = if a.get("outputDir").and_then(Value::as_str) == Some("media") {
                         crate::config::root_dir().join("media")
                     } else {
@@ -1800,6 +2152,10 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         other => ToolOut::err(format!("Herramienta no implementada en Rust: {other}")),
     };
 
+    if crate::tools::returns_messages(name) {
+        out = out.third_party();
+    }
+
     // Verificación post-envío (solo app): nunca afecta a la contabilidad del envío.
     if !out.is_error && matches!(name, "wa_send_text" | "wa_reply") && !dry {
         let chk = run_wa(ctx, &["read", "-To", to.as_str(), "-Last", "3"], key);
@@ -1818,8 +2174,13 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
         });
     }
 
-    if (real_send && !out.is_error) || (real_send && out.text.contains(uia_app::MAYBE_SENT_PREFIX))
-    {
+    if real_send {
+        out = settle_doubt(ctx, out, key);
+    }
+    if is_send && dry && !out.is_error {
+        out.text.push_str(&dry_run_notes(ctx, recipient, is_reply));
+    }
+    if real_send && (!out.is_error || maybe_sent(&out.text)) {
         register_send(ctx, recipient);
     }
     if is_send && !dry {
@@ -1833,6 +2194,8 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 | "wa_mark_read"
                 | "wa_export_chat"
                 | "wa_optout_add"
+                | "wa_optout_remove"
+                | "wa_client_save"
                 | "wa_templates_save"
                 | "wa_config_set"
                 | "wa_idem_clear"
@@ -1843,11 +2206,11 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 | "waweb_download_media"
         );
     if audit_action {
-        audit(
+        let warning = audit(
             ctx,
             json!({
                 "tool": name,
-                "to": to,
+                "to": if to.is_empty() { a.get("contact").and_then(Value::as_str).unwrap_or("") } else { to.as_str() },
                 "target": a.get("target"),
                 "query": a.get("query"),
                 "key": a.get("key"),
@@ -1860,6 +2223,9 @@ pub fn dispatch(ctx: &Ctx, name: &str, a: &Value, key: &str) -> ToolOut {
                 "code": out.code
             }),
         );
+        if let Some(w) = warning {
+            out.text.push_str(&format!("\nAviso: {w}."));
+        }
     }
     out
 }
@@ -1932,10 +2298,12 @@ mod tests {
     fn test_ctx_full(dir: &std::path::Path, wa: Runner, br: Runner, stdin: RunnerStdin) -> Ctx {
         let cfg = Config {
             min_send_interval_ms: 0,
+            cooldown_hours_per_contact: 6.0,
+            allowed_roots: vec!["*".into()],
             ..Config::default()
         };
         Ctx {
-            cfg,
+            cfg: Arc::new(Live::new(cfg, false)),
             state: Arc::new(Mutex::new(State::default())),
             state_error: None,
             reg: runners::new_registry(),
@@ -1969,6 +2337,8 @@ mod tests {
                 .push(args.iter().map(|s| s.to_string()).collect());
             if fail {
                 Err("UIA no disponible (prueba)".to_string())
+            } else if args[0] == "read" {
+                Ok("Hola, ¿precio? 4:15 PM".to_string())
             } else {
                 Ok("uia ok".to_string())
             }
@@ -2025,7 +2395,7 @@ mod tests {
     fn idempotencia_reserva_resultado_y_ttl() {
         let dir = temp_dir("idem");
         let calls = calls_log();
-        let mut ctx = test_ctx(
+        let ctx = test_ctx(
             &dir,
             recording_runner(calls.clone()),
             recording_runner(calls_log()),
@@ -2066,7 +2436,7 @@ mod tests {
 
         // Pendiente expirado (TTL 5 min): se vuelve a ejecutar.
         // (cooldown a 0: el envío anterior de este mismo contacto ya cuenta)
-        ctx.cfg.cooldown_hours_per_contact = 0.0;
+        ctx.cfg.edit(|c| c.cooldown_hours_per_contact = 0.0);
         ctx.state.lock().unwrap().idem.insert(
             "pend".into(),
             IdemEntry {
@@ -2111,13 +2481,13 @@ mod tests {
     fn allowlist_cooldown_y_limite_diario() {
         let dir = temp_dir("policy");
         let calls = calls_log();
-        let mut ctx = test_ctx(
+        let ctx = test_ctx(
             &dir,
             recording_runner(calls.clone()),
             recording_runner(calls_log()),
         );
 
-        ctx.cfg.allowlist = vec!["3001112233".into()];
+        ctx.cfg.edit(|c| c.allowlist = vec!["3001112233".into()]);
         let denied = dispatch(
             &ctx,
             "wa_send_text",
@@ -2128,7 +2498,7 @@ mod tests {
         assert!(denied.text.contains("lista blanca"));
         assert_eq!(sent_calls(&calls), 0);
 
-        ctx.cfg.allowlist.clear();
+        ctx.cfg.edit(|c| c.allowlist.clear());
         ctx.state.lock().unwrap().contacts.insert(
             "3001112233".into(),
             crate::state::ContactRec {
@@ -2147,8 +2517,8 @@ mod tests {
         assert!(cooldown.text.contains("Cooldown"));
         assert_eq!(sent_calls(&calls), 0);
 
-        ctx.cfg.cooldown_hours_per_contact = 0.0;
-        ctx.cfg.daily_limit_per_contact = 30;
+        ctx.cfg.edit(|c| c.cooldown_hours_per_contact = 0.0);
+        ctx.cfg.edit(|c| c.daily_limit_per_contact = 30);
         let today = DateTime::now().local_day_key();
         ctx.state.lock().unwrap().contacts.insert(
             "3001112233".into(),
@@ -2174,12 +2544,12 @@ mod tests {
     fn no_send_bloquea_envios_reales_pero_no_dryrun() {
         let dir = temp_dir("nosend");
         let calls = calls_log();
-        let mut ctx = test_ctx(
+        let ctx = test_ctx(
             &dir,
             recording_runner(calls.clone()),
             recording_runner(calls_log()),
         );
-        ctx.cfg.no_send = true;
+        ctx.cfg.edit(|c| c.no_send = true);
 
         let blocked = dispatch(
             &ctx,
@@ -2243,13 +2613,13 @@ mod tests {
     #[test]
     fn auditoria_rota_y_enmascara_con_privacy_mode() {
         let dir = temp_dir("audit");
-        let mut ctx = test_ctx(
+        let ctx = test_ctx(
             &dir,
             recording_runner(calls_log()),
             recording_runner(calls_log()),
         );
-        ctx.cfg.audit.max_bytes = 1024;
-        ctx.cfg.audit.keep_files = 2;
+        ctx.cfg.edit(|c| c.audit.max_bytes = 1024);
+        ctx.cfg.edit(|c| c.audit.keep_files = 2);
 
         audit(
             &ctx,
@@ -2266,7 +2636,7 @@ mod tests {
         let current = std::fs::read_to_string(dir.join("whatsapp-mcp-audit.jsonl")).unwrap();
         assert!(current.contains("segunda"));
 
-        ctx.cfg.privacy_mode = true;
+        ctx.cfg.edit(|c| c.privacy_mode = true);
         audit(
             &ctx,
             json!({ "tool": "wa_send_text", "to": "+573001234567", "marca": "privada" }),
@@ -2360,8 +2730,7 @@ mod tests {
         assert!(detailed.text.contains("[wa_read_chat]"));
         assert!(detailed.text.contains("Ana: hola"));
 
-        assert!(script_read_chat("3001112233", 5, true).contains("map(m => m.texto)"));
-        assert!(script_read_chat("3001112233", 5, false).contains("JSON.stringify(msgs"));
+        assert!(web::script_read_chat("3001112233", 5, "", "").contains("JSON.stringify(msgs"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2447,14 +2816,17 @@ mod tests {
         let sin_confirmar = dispatch(&ctx, "wa_delete_message", &json!({"to":"3001112233"}), "k2");
         assert!(sin_confirmar.is_error);
         assert!(sin_confirmar.text.contains("confirmDelete"));
+        // Confirmar no basta: hay que decir qué mensaje, y wa.ps1 nunca borra.
+        let ciego = dispatch(
+            &ctx,
+            "wa_delete_message",
+            &json!({"to":"3001112233","confirmDelete":true}),
+            "k3",
+        );
         assert!(
-            !dispatch(
-                &ctx,
-                "wa_delete_message",
-                &json!({"to":"3001112233","confirmDelete":true}),
-                "k3"
-            )
-            .is_error
+            ciego.is_error && ciego.text.contains("match"),
+            "{}",
+            ciego.text
         );
         assert!(
             !dispatch(
@@ -2480,7 +2852,7 @@ mod tests {
 
         let log: Vec<String> = calls.lock().unwrap().iter().map(|c| c.join(" ")).collect();
         let has = |s: &str| log.iter().any(|l| l == s);
-        assert!(has("delete -To 3001112233 -ConfirmDelete"), "{log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("delete")), "{log:?}");
         assert!(
             has("searchchat -To 3001112233 -Text factura -Limit 5"),
             "{log:?}"
@@ -2640,7 +3012,7 @@ mod tests {
         assert!(out.text.contains("- (2) Ana 9:05 AM hola"));
         assert_eq!(
             calls.lock().unwrap()[0].join(" "),
-            "chats -Limit 100 -Offset 0"
+            "chats -Limit 100 -Offset 0 -Raw"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -3326,13 +3698,13 @@ mod tests {
         let real = dispatch(
             &ctx,
             "wa_delete_message",
-            &json!({"to":"3001112233","confirmDelete":true}),
+            &json!({"to":"3001112233","confirmDelete":true,"match":"adiós"}),
             "k4",
         );
         assert!(!real.is_error, "{}", real.text);
         assert_eq!(
             uia_calls.lock().unwrap()[2].join(" "),
-            "delete 3001112233 real"
+            "delete 3001112233 real adiós"
         );
         assert!(ps_calls.lock().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3343,7 +3715,7 @@ mod tests {
         let dir = temp_dir("fwd-gates");
         let uia_calls = calls_log();
         let ps_calls = calls_log();
-        let mut ctx = test_ctx_uia(
+        let ctx = test_ctx_uia(
             &dir,
             recording_runner(ps_calls.clone()),
             recording_runner(calls_log()),
@@ -3359,11 +3731,11 @@ mod tests {
 
         // Sin confirm ni dryRun, o con --no-send, no se toca WhatsApp.
         assert!(fwd(&ctx, json!({})).text.contains("bloqueado"));
-        ctx.cfg.no_send = true;
+        ctx.cfg.edit(|c| c.no_send = true);
         assert!(fwd(&ctx, json!({ "confirm": true }))
             .text
             .contains("--no-send"));
-        ctx.cfg.no_send = false;
+        ctx.cfg.edit(|c| c.no_send = false);
         assert!(uia_calls.lock().unwrap().is_empty());
 
         // dryRun comprueba el destino y no cuenta como envío.
@@ -3375,11 +3747,11 @@ mod tests {
         assert!(ctx.state.lock().unwrap().contacts.is_empty());
 
         // La lista blanca y el opt-out miran al destino, no al chat de origen.
-        ctx.cfg.allowlist = vec!["@origen".to_string()];
+        ctx.cfg.edit(|c| c.allowlist = vec!["@origen".to_string()]);
         assert!(fwd(&ctx, json!({ "confirm": true }))
             .text
             .contains("lista blanca"));
-        ctx.cfg.allowlist.clear();
+        ctx.cfg.edit(|c| c.allowlist.clear());
         let optout = dir.join("wa-optout.json");
         assistant::optout_add(&optout, "3001112233").unwrap();
         assert!(fwd(&ctx, json!({ "confirm": true }))
@@ -3399,6 +3771,128 @@ mod tests {
             .text
             .contains("Cooldown"));
         assert!(ps_calls.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn excluir_el_numero_bloquea_tambien_el_nombre() {
+        let dir = temp_dir("alias");
+        let calls = calls_log();
+        let ctx = test_ctx(
+            &dir,
+            recording_runner(calls.clone()),
+            recording_runner(calls_log()),
+        );
+        ctx.cfg.edit(|c| c.cooldown_hours_per_contact = 0.0);
+        let run = |tool: &str, args: Value| dispatch(&ctx, tool, &args, "k");
+        let text = |to: &str, how: &str| json!({ "to": to, "text": "hola", how: true });
+        run("wa_optout_add", json!({ "contact": "3001112233" }));
+
+        // Mientras no se conoce su número, el ensayo lo advierte.
+        let dry = run("wa_send_text", text("Ana", "dryRun"));
+        assert!(dry.text.contains("no se conoce el número"), "{}", dry.text);
+        run(
+            "wa_client_save",
+            json!({ "name": "Ana", "number": "+57 300 111 2233" }),
+        );
+        let before = calls.lock().unwrap().len();
+        let out = run("wa_send_text", text("Ana", "confirm"));
+        assert!(out.is_error && out.text.contains("opt-out"), "{}", out.text);
+        assert_eq!(calls.lock().unwrap().len(), before);
+        let dry = run("wa_send_text", text("Ana", "dryRun"));
+        assert!(dry.text.contains("se bloquearía"), "{}", dry.text);
+
+        // Quitarlo exige confirmación.
+        assert!(run("wa_optout_remove", json!({ "contact": "3001112233" })).is_error);
+        assert!(
+            !run(
+                "wa_optout_remove",
+                json!({ "contact": "3001112233", "confirm": true })
+            )
+            .is_error
+        );
+        assert!(!run("wa_send_text", text("Ana", "confirm")).is_error);
+
+        // El límite es por persona, se la llame como se la llame.
+        ctx.cfg.edit(|c| c.daily_limit_per_contact = 1);
+        assert!(run("wa_send_text", text("3001112233", "confirm"))
+            .text
+            .contains("Límite diario"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn responder_no_espera_y_lo_dudoso_cuenta_como_enviado() {
+        let dir = temp_dir("dudoso");
+        let web: Runner = Arc::new(|args, _| {
+            if args[0] == "execute" {
+                Err("Enviado pero no se pudo verificar [pudo enviarse]".to_string())
+            } else {
+                Ok("ok".to_string())
+            }
+        });
+        let ctx = test_ctx(&dir, recording_runner(calls_log()), web);
+        let args = json!({ "to": "Ana", "text": "hola", "confirm": true, "idempotencyKey": "p1" });
+        assert!(dispatch(&ctx, "waweb_send_text", &args, "k1").is_error);
+        {
+            let mut st = ctx.state.lock().unwrap();
+            assert_eq!(st.contacts["ana"].count, 1, "un envío dudoso cuenta");
+            st.idem.get_mut("p1").unwrap().ts -= 60 * 60 * 1000;
+        }
+        let again = dispatch(&ctx, "waweb_send_text", &args, "k2");
+        assert_eq!(again.code.as_deref(), Some("WA_IDEMPOTENT"));
+
+        let other = json!({ "to": "Ana", "text": "otra", "confirm": true });
+        assert!(dispatch(&ctx, "wa_send_text", &other, "k3")
+            .text
+            .contains("Cooldown"));
+        assert!(!dispatch(&ctx, "wa_reply", &other, "k4").is_error);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn solo_lectura_ajustes_protegidos_y_carpetas() {
+        let dir = temp_dir("solo-lectura");
+        let calls = calls_log();
+        let ctx = test_ctx(
+            &dir,
+            recording_runner(calls.clone()),
+            recording_runner(calls_log()),
+        );
+        let locked = dispatch(
+            &ctx,
+            "wa_config_set",
+            &json!({ "key": "allowlist", "value": [] }),
+            "k1",
+        );
+        assert!(
+            locked.text.contains("solo lo cambia el usuario"),
+            "{}",
+            locked.text
+        );
+
+        let file = dir.join("doc.txt");
+        std::fs::write(&file, "x").unwrap();
+        let send = json!({ "to": "Ana", "path": file, "confirm": true });
+        ctx.cfg
+            .edit(|c| c.allowed_roots = vec![dir.join("otra").display().to_string()]);
+        assert!(dispatch(&ctx, "wa_send_file", &send, "k2")
+            .text
+            .contains("carpeta permitida"));
+        ctx.cfg
+            .edit(|c| c.allowed_roots = vec![dir.display().to_string()]);
+        assert!(!dispatch(&ctx, "wa_send_file", &send, "k3").is_error);
+
+        let n = calls.lock().unwrap().len();
+        ctx.cfg.edit(|c| c.read_only = true);
+        for tool in ["wa_send_file", "wa_mark_read", "wa_idem_clear"] {
+            assert!(dispatch(&ctx, tool, &send, "k4")
+                .text
+                .contains("solo lectura"));
+        }
+        assert_eq!(calls.lock().unwrap().len(), n);
+        let read = dispatch(&ctx, "wa_read_chat", &json!({ "to": "Ana" }), "k5");
+        assert_eq!(read.extra.unwrap()["untrusted"], true);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3460,7 +3954,7 @@ mod tests {
     fn archivos_de_reglas_danados_bloquean_los_envios() {
         let dir = temp_dir("reglas-danadas");
         let calls = calls_log();
-        let mut ctx = test_ctx(
+        let ctx = test_ctx(
             &dir,
             recording_runner(calls.clone()),
             recording_runner(calls.clone()),
@@ -3469,11 +3963,12 @@ mod tests {
             let args = json!({ "to": "3001112233", "text": "hola", "confirm": true });
             dispatch(ctx, "wa_send_text", &args, "k1")
         };
-        ctx.cfg.problem = Some("wa-config.json ilegible: prueba".to_string());
+        ctx.cfg
+            .edit(|c| c.problem = Some("wa-config.json ilegible: prueba".to_string()));
         let out = send(&ctx);
         assert!(out.is_error);
         assert_eq!(out.code.as_deref(), Some("WA_CONFIG_INVALID"));
-        ctx.cfg.problem = None;
+        ctx.cfg.edit(|c| c.problem = None);
 
         let optout = dir.join("wa-optout.json");
         std::fs::write(&optout, "[\"300111").unwrap();
@@ -3540,7 +4035,8 @@ mod tests {
                 "contact": contact,
                 "name": "Cliente",
                 "text": text,
-                "scheduledAt": "2000-01-01T00:00:00.000Z"
+                "scheduledAt": "2000-01-01T00:00:00.000Z",
+                "lastInboundAt": "2000-01-01T00:00:00.000Z"
             }))
             .collect::<Vec<_>>())
     }
@@ -3647,7 +4143,7 @@ mod tests {
                         return Err("falló el segundo".to_string());
                     }
                 }
-                Ok("uia ok".to_string())
+                Ok("Hola 4:15 PM".to_string())
             })
         };
         let ctx = test_ctx_uia(
@@ -3701,7 +4197,7 @@ mod tests {
             "k1",
         );
         assert!(!out.is_error, "{}", out.text);
-        assert_eq!(uia_calls.lock().unwrap().len(), 10, "máximo 10 por lote");
+        assert_eq!(sent_calls(&uia_calls), 10, "máximo 10 por lote");
 
         // Ya salieron 10 hoy: con maxPerDay 10 un lote nuevo no envía nada.
         let nuevos: Vec<String> = (12..15).map(|i| format!("30000000{i:02}")).collect();
@@ -3714,7 +4210,173 @@ mod tests {
         );
         assert!(!out2.is_error, "{}", out2.text);
         assert!(out2.text.contains("límite diario"), "{}", out2.text);
-        assert_eq!(uia_calls.lock().unwrap().len(), 10);
+        assert_eq!(sent_calls(&uia_calls), 10);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn campana_omite_pausa_continua_e_informa() {
+        let dir = temp_dir("campaign-run");
+        let calls = calls_log();
+        let msg =
+            |autor: &str, texto: &str| json!({ "autor": autor, "hora": "4:15 PM", "texto": texto });
+        let chats = Arc::new(Mutex::new(std::collections::HashMap::from([
+            ("Ana", json!([msg("contacto", "¿precio?")])),
+            ("Beto", json!([msg("contacto", "no me escriban más")])),
+            ("Caro", json!([msg("yo", "hola")])),
+            ("Dani", json!([msg("contacto", "gracias")])),
+        ])));
+        let uia: Runner = {
+            let (calls, chats) = (calls.clone(), chats.clone());
+            Arc::new(move |args, _| {
+                calls
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| s.to_string()).collect());
+                if args[0] == "read" {
+                    return Ok(format!(
+                        "x{}{}",
+                        messages::FIELDS_MARK,
+                        chats.lock().unwrap()[args[1]]
+                    ));
+                }
+                Ok("ok".to_string())
+            })
+        };
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(calls.clone()),
+            recording_runner(calls_log()),
+            uia,
+        );
+        assistant::optout_add(&ctx.optout_file(), "Eva").unwrap();
+        let photo = dir.join("foto.jpg");
+        std::fs::write(&photo, "x").unwrap();
+        let mut queue = campaign_queue(&[
+            ("Ana", "hola Ana"),
+            ("Beto", "hola"),
+            ("Caro", "hola"),
+            ("Eva", "hola"),
+            ("Fina", "hola"),
+            ("Dani", "hola Dani"),
+        ]);
+        queue[4]["lastInboundAt"] = json!("");
+        queue[5]["photo"] = json!(photo);
+        let run = |args: Value| dispatch(&ctx, "wa_campaign_send", &args, "k1");
+        let out = run(json!({ "queue": queue, "confirm": true, "maxBatch": 5 }));
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text.contains("1 enviado(s), 4 omitido(s)"),
+            "{}",
+            out.text
+        );
+        assert_eq!(sent_calls(&calls), 1);
+        let id = out.extra.unwrap()["campaignId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Pausada no envía; reanudada sigue donde iba, con la foto y el texto de pie.
+        let control = |action: &str| {
+            dispatch(
+                &ctx,
+                "wa_campaign_control",
+                &json!({ "campaignId": id, "action": action }),
+                "k2",
+            )
+        };
+        assert!(!control("pause").is_error);
+        let more = json!({ "campaignId": id, "confirm": true });
+        assert!(run(more.clone()).text.contains("pausada"));
+        assert!(!control("resume").is_error);
+        let out = run(more.clone());
+        assert!(out.text.contains("1 enviado(s)"), "{}", out.text);
+        let log: Vec<String> = calls.lock().unwrap().iter().map(|c| c.join(" ")).collect();
+        assert!(
+            log.iter()
+                .any(|l| l.starts_with("file -To Dani") && l.ends_with("-Caption hola Dani")),
+            "{log:?}"
+        );
+
+        // El informe cuenta quién respondió después del mensaje.
+        chats.lock().unwrap().insert(
+            "Ana",
+            json!([msg("yo", "hola Ana"), msg("contacto", "sí, me interesa")]),
+        );
+        chats
+            .lock()
+            .unwrap()
+            .insert("Dani", json!([msg("yo", "hola Dani")]));
+        let rep = dispatch(
+            &ctx,
+            "wa_campaign_report",
+            &json!({ "campaignId": id, "checkReplies": true }),
+            "k3",
+        );
+        let v: Value = serde_json::from_str(&rep.text).unwrap();
+        assert_eq!(
+            (
+                &v["enviados"],
+                &v["omitidos"],
+                &v["pendientes"],
+                &v["respuestas"]
+            ),
+            (&json!(2), &json!(4), &json!(0), &json!(1)),
+            "{}",
+            rep.text
+        );
+        assert!(!control("cancel").is_error);
+        assert!(control("resume").is_error);
+        assert!(run(json!({ "campaignId": "../x", "confirm": true })).is_error);
+
+        // Con el historial dañado no se sabe a quién se escribió: no sale nada.
+        std::fs::write(dir.join("campaign-state.json"), "{").unwrap();
+        let queue = campaign_queue(&[("Gil", "hola")]);
+        let sent = sent_calls(&calls);
+        let out = run(json!({ "queue": queue, "confirm": true }));
+        assert!(out.text.contains("dañado"), "{}", out.text);
+        assert_eq!(sent_calls(&calls), sent);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn leer_por_campos_estado_y_mensaje_concreto() {
+        let dir = temp_dir("campos");
+        let uia: Runner = Arc::new(|args, _| match args[0] {
+            "read" => Ok("hola 4:10 PM\nte llamo 4:15 PM Read\nno me escribas más 4:20 PM".into()),
+            _ => Ok(args.join(" ")),
+        });
+        let ps = calls_log();
+        let ctx = test_ctx_uia(
+            &dir,
+            recording_runner(ps.clone()),
+            recording_runner(calls_log()),
+            uia,
+        );
+        let run = |tool: &str, args: Value| dispatch(&ctx, tool, &args, "k");
+        let read = run("wa_read_chat", json!({ "to": "Ana", "sinceLast": true }));
+        assert!(read.text.contains("wa_optout_add"), "{}", read.text);
+        let extra = read.extra.unwrap();
+        assert_eq!(extra["mensajes"][1]["estado"], "leído");
+        assert_eq!(
+            (&extra["pideBaja"], &extra["untrusted"]),
+            (&json!(true), &json!(true))
+        );
+        let again = run("wa_read_chat", json!({ "to": "Ana", "sinceLast": true }));
+        assert!(again.text.contains("nada nuevo"), "{}", again.text);
+
+        let reply = json!({ "to": "Ana", "text": "ok", "match": "te llamo", "confirm": true });
+        assert!(run("wa_reply", reply)
+            .text
+            .starts_with("reply Ana ok real te llamo"));
+        let steps = run("wa_diagnose", json!({ "to": "Ana" }));
+        assert!(steps.text.contains("ensayar un envío"), "{}", steps.text);
+        assert!(run(
+            "wa_schedule_add",
+            json!({ "to": "Ana", "text": "x", "at": "2001-01-01T09:00", "confirm": true })
+        )
+        .text
+        .contains("ya pasó"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3730,7 +4392,8 @@ mod tests {
         );
         let future = json!([{
             "contact": "3001112233", "text": "hola",
-            "scheduledAt": "2999-01-01T00:00:00.000Z"
+            "scheduledAt": "2999-01-01T00:00:00.000Z",
+            "lastInboundAt": "2000-01-01T00:00:00.000Z"
         }]);
         let out = dispatch(
             &ctx,
@@ -3748,12 +4411,12 @@ mod tests {
     #[test]
     fn auditoria_cifrada_con_dpapi_y_descifrable_desde_tail() {
         let dir = temp_dir("audit-enc");
-        let mut ctx = test_ctx(
+        let ctx = test_ctx(
             &dir,
             recording_runner(calls_log()),
             recording_runner(calls_log()),
         );
-        ctx.cfg.audit.encrypt = true;
+        ctx.cfg.edit(|c| c.audit.encrypt = true);
         audit(
             &ctx,
             json!({ "tool": "wa_send_text", "to": "+573001234567", "marca": "secreta" }),

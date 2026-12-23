@@ -58,6 +58,21 @@ fn main() {
         }
         return;
     }
+    // Muestra un chat exportado con `exports.encrypt`.
+    if let Some(i) = args.iter().position(|a| a == "--decrypt-export") {
+        let file = args.get(i + 1).cloned().unwrap_or_default();
+        let plain = std::fs::read_to_string(&file)
+            .map_err(|e| e.to_string())
+            .and_then(|t| whatsapp_mcp::audit_crypto::decrypt_line(&t));
+        match plain {
+            Ok(t) => println!("{t}"),
+            Err(e) => {
+                eprintln!("No se pudo descifrar {file}: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--audit-decrypt") {
         let file = whatsapp_mcp::state::data_dir().join("whatsapp-mcp-audit.jsonl");
         match whatsapp_mcp::audit_crypto::decrypt_file(&file) {

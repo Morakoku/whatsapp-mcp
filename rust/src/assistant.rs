@@ -50,13 +50,16 @@ pub fn default_config_json() -> Value {
     json!({
         "allowlist": [],
         "allowedRoots": [],
-        "cooldownHoursPerContact": 6,
+        "cooldownHoursPerContact": 0,
         "dailyLimitPerContact": 30,
         "minSendIntervalMs": 2000,
         "quietHours": { "enabled": false, "start": 20, "end": 7 },
         "timeouts": { "appMs": 180000, "browseMs": 180000 },
         "audit": { "maxBytes": 5242880, "keepFiles": 3 },
         "privacyMode": false,
+        "readOnly": false,
+        "exports": { "encrypt": false, "keepDays": 0 },
+        "transcribe": [],
         "wawebMaxFileBytes": 16777216
     })
 }
@@ -231,6 +234,93 @@ pub fn optout_add(path: &Path, contact: &str) -> Result<Value, String> {
     Ok(json!({ "added": true, "contact": c, "total": list.len(), "contacts": list }))
 }
 
+/// Programa y argumentos para transcribir `file`; `None` si no está configurado.
+pub fn transcribe_command(config: &[String], file: &str) -> Option<Vec<String>> {
+    config.first().filter(|p| !p.trim().is_empty())?;
+    let mut argv: Vec<String> = config.iter().map(|a| a.replace("{file}", file)).collect();
+    if !config.iter().any(|a| a.contains("{file}")) {
+        argv.push(file.to_string());
+    }
+    Some(argv)
+}
+
+/// Diferencias entre dos esqueletos de la ventana: piezas que se han dejado de ver y tipos
+/// de elemento que aparecen o desaparecen.
+pub fn compare_snapshots(before: Option<&Value>, now: &Value) -> Value {
+    let pieces = |v: &Value, want: bool| -> Vec<String> {
+        v["piezas"]
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .filter(|(_, x)| x.as_bool() == Some(want))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let missing = pieces(now, false);
+    let mut out = json!({ "piezas": now["piezas"], "faltan": missing });
+    if let Some(old) = before {
+        let kinds = |v: &Value| -> Vec<String> {
+            v["tipos"]
+                .as_object()
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        let (a, b) = (kinds(old), kinds(now));
+        let had = pieces(old, true);
+        let lost: Vec<&String> = missing.iter().filter(|m| had.contains(m)).collect();
+        out["cambios"] = json!({
+            "desde": old["fecha"],
+            "piezasPerdidas": lost,
+            "tiposNuevos": b.iter().filter(|k| !a.contains(k)).collect::<Vec<_>>(),
+            "tiposQueFaltan": a.iter().filter(|k| !b.contains(k)).collect::<Vec<_>>(),
+        });
+    }
+    out
+}
+
+/// Quita a un contacto de la lista. Devuelve cuántas entradas había de él.
+pub fn optout_remove(path: &Path, contact: &str) -> Result<usize, String> {
+    let list = load_optout(path)?;
+    let kept: Vec<&String> = list.iter().filter(|x| !same_contact(x, contact)).collect();
+    let removed = list.len() - kept.len();
+    if removed > 0 {
+        save_json(path, &json!(kept))?;
+    }
+    Ok(removed)
+}
+
+/// Claves que un agente puede cambiar con `wa_config_set`. Las demás son frenos de envío
+/// o de privacidad: solo las cambia el usuario, editando el archivo o arrancando el
+/// servidor con `WA_ALLOW_CONFIG=1`.
+pub fn config_key_is_open(key: &str) -> bool {
+    let root = key.trim().split('.').next().unwrap_or("");
+    matches!(root, "timeouts" | "wawebMaxFileBytes")
+}
+
+/// Entrada de auditoría sin datos personales: contactos enmascarados y nada de textos.
+pub fn private_entry(entry: &mut Value) {
+    let Some(o) = entry.as_object_mut() else {
+        return;
+    };
+    for (field, value) in o.iter_mut() {
+        let Some(s) = value.as_str() else {
+            continue;
+        };
+        let hidden = match field.as_str() {
+            "to" | "target" if s.chars().filter(char::is_ascii_digit).count() >= 4 => {
+                util::mask_contact(s)
+            }
+            "to" | "target" | "text" | "caption" | "query" | "output" | "path" if !s.is_empty() => {
+                format!("[oculto: {} caracteres]", s.chars().count())
+            }
+            _ => continue,
+        };
+        *value = json!(hidden);
+    }
+}
+
 /// ¿El contacto está en la lista de opt-out?
 pub fn is_opted_out(path: &Path, to: &str) -> Result<bool, String> {
     let list = load_optout(path)?;
@@ -400,6 +490,35 @@ pub fn to_csv(rows: &[Value], cols: &[&str]) -> String {
     lines.join("\r\n")
 }
 
+/// Borra las exportaciones con más de `days` días (0 = ninguna). Solo toca los archivos
+/// que crea `wa_export_chat`.
+pub fn purge_exports(dir: &Path, days: u64) -> usize {
+    if days == 0 {
+        return 0;
+    }
+    let max_age = std::time::Duration::from_secs(days * 24 * 3600);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let ours = [".txt", ".md", ".json"]
+                .iter()
+                .any(|x| name.trim_end_matches(".enc").ends_with(x));
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|age| age > max_age)
+                .unwrap_or(false);
+            ours && old && std::fs::remove_file(e.path()).is_ok()
+        })
+        .count()
+}
+
 // --- Resumen de no leídos ---
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,13 +529,17 @@ pub struct UnreadChat {
 
 /// Parsea la salida de `wa.ps1 chats` quedándose con las líneas con no leídos.
 pub fn parse_unread_chats(text: &str) -> Vec<UnreadChat> {
-    const PREFIXES: [&str; 6] = [
+    const PREFIXES: [&str; 10] = [
         "unread messages ",
         "unread message ",
         "mensajes no leídos ",
         "mensaje no leído ",
         "mensajes sin leer ",
         "mensaje sin leer ",
+        "mensajes nuevos ",
+        "mensaje nuevo ",
+        "new messages ",
+        "new message ",
     ];
     let mut out = Vec::new();
     for line in text.lines() {
@@ -504,7 +627,7 @@ pub fn campaign_apply(state_path: &Path, plan: &Value) -> Result<Value, String> 
             "Plan de campaña inválido: se esperaba {queue:[...]} o una lista de mensajes."
                 .to_string()
         })?;
-    let mut st: CampaignState = crate::campaign::load_state(state_path);
+    let mut st: CampaignState = crate::campaign::load_state_checked(state_path)?;
     let mut aplicados = 0usize;
     let mut omitidos = 0usize;
     let mut max_ts: Option<DateTime> = None;
@@ -688,6 +811,55 @@ mod tests {
         assert!(err.contains("wa-config"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{esto no es json");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn auditoria_privada_no_guarda_textos_ni_nombres() {
+        let mut e = json!({ "tool": "wa_send_text", "to": "Ana Ruiz", "target": "+573001234567",
+            "text": "mi clave es 123", "output": "Enviado a Ana", "path": "C:\\ana.pdf", "dryRun": false });
+        private_entry(&mut e);
+        let s = e.to_string();
+        for secret in ["Ana", "ana.pdf", "clave", "300123"] {
+            assert!(!s.contains(secret), "{secret}: {s}");
+        }
+        assert!(s.contains("4567") && s.contains("wa_send_text"));
+    }
+
+    #[test]
+    fn transcripcion_y_cambios_de_pantalla() {
+        let cfg = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(transcribe_command(&[], "a.ogg"), None);
+        assert_eq!(
+            transcribe_command(&cfg(&["w", "-f", "{file}", "-l"]), "a b.ogg").unwrap(),
+            ["w", "-f", "a b.ogg", "-l"]
+        );
+        assert_eq!(transcribe_command(&cfg(&["w"]), "a").unwrap(), ["w", "a"]);
+
+        let old = json!({ "piezas": { "buscador": true, "menu": false }, "tipos": { "Edit": 2, "Group": 9 } });
+        let new = json!({ "piezas": { "buscador": false, "menu": false }, "tipos": { "Edit": 1, "List": 3 } });
+        let d = compare_snapshots(Some(&old), &new);
+        assert_eq!(d["cambios"]["piezasPerdidas"], json!(["buscador"]));
+        assert_eq!(d["cambios"]["tiposNuevos"], json!(["List"]));
+        assert_eq!(d["cambios"]["tiposQueFaltan"], json!(["Group"]));
+        assert!(compare_snapshots(None, &new)["cambios"].is_null());
+    }
+
+    #[test]
+    fn solo_los_ajustes_tecnicos_estan_abiertos_al_agente() {
+        assert!(config_key_is_open("timeouts.appMs"));
+        for k in [
+            "allowlist",
+            "dailyLimitPerContact",
+            "quietHours.enabled",
+            "allowedRoots",
+            "readOnly",
+            "transcribe",
+            "privacyMode",
+            "audit.encrypt",
+            "",
+        ] {
+            assert!(!config_key_is_open(k), "{k}");
+        }
     }
 
     #[test]

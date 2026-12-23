@@ -520,6 +520,9 @@ pub struct QueuedMessage {
     pub text: String,
     pub photo: Option<String>,
     pub scheduled_at: String,
+    /// Último mensaje del cliente (sin él, `wa_campaign_send` no le escribe).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub last_inbound_at: String,
 }
 
 /// Cliente rechazado con su motivo.
@@ -628,6 +631,24 @@ fn normalized_state(state: &State) -> State {
         out.last_campaign_at = None;
     }
     out
+}
+
+/// Lee el estado para enviar: sin archivo está vacío, pero si existe y no se entiende es un
+/// error. Tratarlo como vacío olvidaría a quién se escribió ya.
+pub fn load_state_checked(file: &Path) -> Result<State, String> {
+    let name = "campaign-state.json";
+    let text = match fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
+        Err(e) => return Err(format!("{name} ilegible: {e}. No se envía nada.")),
+    };
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) if v.is_object() => Ok(State::from_json_value(&v)),
+        _ => Err(format!(
+            "{name} está dañado y no se sabe a quién se escribió ya. Repáralo o bórralo conscientemente; no se envía nada."
+        )),
+    }
 }
 
 /// Lee el estado tolerando BOM y JSON inválido (devuelve estado vacío).
@@ -1156,6 +1177,7 @@ pub fn plan_campaign(input: &PlanInput) -> Plan {
             text,
             photo,
             scheduled_at: cursor.to_iso_utc(),
+            last_inbound_at: inbound.to_iso_utc(),
         });
 
         let gap = min_gap + rng.next() * (max_gap - min_gap);

@@ -7,6 +7,7 @@
 //! y descargar media (`downloadmedia`).
 //! Los helpers de matching son puros y se prueban sin tocar la app real.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -19,17 +20,14 @@ use uiautomation::patterns::{
 use uiautomation::types::{ControlType, ScrollAmount};
 use uiautomation::UIElement;
 
+use crate::messages::{self, Msg};
+use crate::op;
+
 /// Marca de error: el mensaje pudo haberse enviado ya (no reintentar por PowerShell).
 pub const MAYBE_SENT_PREFIX: &str = "[pudo enviarse]";
 
 /// Plazo para que el buscador asiente el filtro o aparezca el composer.
 const WAIT_MS: u64 = 8000;
-
-/// Corte horizontal entre la lista de chats/paneles (izquierda) y el chat (derecha).
-const CHAT_AREA_X: i32 = 350;
-
-/// Alto aproximado de la cabecera del chat, relativo al borde superior de la ventana.
-const HEADER_HEIGHT: i32 = 160;
 
 /// Etiquetas del menú (⋮) de la cabecera del chat, en inglés y español.
 const CHAT_MENU_LABELS: &[&str] = &["Menu", "Menú", "More options", "Más opciones"];
@@ -48,12 +46,17 @@ pub fn force_ps() -> bool {
 
 pub struct WaApp {
     automation: UIAutomation,
+    /// Dónde empieza el chat (se mide una vez por operación).
+    chat_left: Cell<Option<i32>>,
 }
 
 impl WaApp {
     pub fn new() -> Result<Self, String> {
         let automation = UIAutomation::new().map_err(|e| e.to_string())?;
-        Ok(WaApp { automation })
+        Ok(WaApp {
+            automation,
+            chat_left: Cell::new(None),
+        })
     }
 
     /// Ventana de WhatsApp (prefiere el contenido WebView2, titulado «…WhatsApp Business»).
@@ -70,11 +73,68 @@ impl WaApp {
         if wins.is_empty() {
             return Err("Ventana de WhatsApp no encontrada".to_string());
         }
+        // Un navegador, un documento o un chat de otra app también pueden llevar
+        // «WhatsApp» en el título: decide el programa dueño de la ventana.
+        let mut seen = Vec::new();
         let best = wins
             .iter()
-            .find(|w| name_of(w).contains("WhatsApp Business"))
-            .unwrap_or(&wins[0]);
-        Ok(best.clone())
+            .filter_map(|w| {
+                let title = name_of(w);
+                let process = w.get_process_id().ok().and_then(process_name);
+                let rank = wa_window_rank(process.as_deref(), &title);
+                seen.push(format!("{title} ({})", process.unwrap_or_default()));
+                Some((rank?, w))
+            })
+            .min_by_key(|(rank, _)| *rank);
+        best.map(|(_, w)| w.clone()).ok_or_else(|| {
+            format!(
+                "Ventana de WhatsApp no encontrada (descartadas: {}).",
+                seen.join(", ")
+            )
+        })
+    }
+
+    /// Escala de la pantalla de la ventana (1.0 = 100 %).
+    fn scale(&self, win: &UIElement) -> f64 {
+        let handle: isize = win
+            .get_native_window_handle()
+            .map(|h| h.into())
+            .unwrap_or_default();
+        window_dpi(handle) as f64 / 96.0
+    }
+
+    /// Borde izquierdo del chat: donde terminan las filas de la lista. Así vale para
+    /// cualquier posición, tamaño y escala de la ventana.
+    fn chat_left(&self, win: &UIElement) -> i32 {
+        if let Some(x) = self.chat_left.get() {
+            return x;
+        }
+        let bounds = win
+            .get_bounding_rectangle()
+            .map(|r| (r.get_left(), r.get_right()))
+            .unwrap_or((0, 0));
+        let rows: Vec<(i32, i32)> = self
+            .elements_of(win, ControlType::DataItem, 20, 300)
+            .iter()
+            .filter_map(|e| e.get_bounding_rectangle().ok())
+            .map(|r| (r.get_left(), r.get_right()))
+            .collect();
+        let (x, measured) = chat_area_left(bounds, self.scale(win), &rows);
+        if measured {
+            self.chat_left.set(Some(x));
+        }
+        x
+    }
+
+    fn top(&self, win: &UIElement) -> i32 {
+        win.get_bounding_rectangle()
+            .map(|r| r.get_top())
+            .unwrap_or(0)
+    }
+
+    /// Borde inferior aproximado de la cabecera del chat.
+    fn header_bottom(&self, win: &UIElement) -> i32 {
+        self.top(win) + (160.0 * self.scale(win)) as i32
     }
 
     /// Filas de chat visibles (DataItem).
@@ -105,18 +165,16 @@ impl WaApp {
     pub fn search_edit(&self, win: &UIElement) -> Result<UIElement, String> {
         let edits = self.edits(win)?;
         for e in &edits {
-            let n = name_of(e).to_lowercase();
-            if n.starts_with("search or start a new chat")
-                || n.starts_with("buscar un chat o iniciar uno nuevo")
-                || n.contains("buscar un chat")
-            {
+            let n = name_of(e);
+            if is_search_label(&n) {
                 return Ok(e.clone());
             }
         }
         // El buscador pierde el Name cuando ya tiene texto: cae al Edit de arriba a la izquierda.
+        let (left, bottom) = (self.chat_left(win), self.header_bottom(win));
         for e in &edits {
             if let Ok(r) = e.get_bounding_rectangle() {
-                if r.get_left() < 400 && r.get_top() < 300 {
+                if r.get_left() < left && r.get_top() < bottom + (bottom - self.top(win)) {
                     return Ok(e.clone());
                 }
             }
@@ -128,8 +186,8 @@ impl WaApp {
     pub fn message_edit(&self, win: &UIElement) -> Result<UIElement, String> {
         let edits = self.edits(win)?;
         for e in &edits {
-            let n = name_of(e).to_lowercase();
-            if n.starts_with("type a message") || n.starts_with("escribir un mensaje") {
+            let n = name_of(e);
+            if is_compose_label(&n) {
                 return Ok(e.clone());
             }
         }
@@ -223,12 +281,50 @@ impl WaApp {
             .map_err(|e| e.to_string())
     }
 
-    /// Escribe texto literal (sin interpretar llaves) en el elemento con foco.
-    pub fn type_text(&self, text: &str) -> Result<(), String> {
-        Keyboard::new()
-            .interval(15)
-            .send_text(text)
-            .map_err(|e| e.to_string())
+    /// Escribe un mensaje en la caja con teclas reales y comprueba que quedó. Los saltos
+    /// de línea van con Mayús+Intro: un Intro suelto enviaría el mensaje a medias.
+    /// Si algo falla, deja la caja vacía.
+    fn compose(&self, edit: &UIElement, text: &str) -> Result<(), String> {
+        edit.set_focus().map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(200));
+        let typed = self.clear_box().and_then(|_| {
+            for (i, line) in typing_lines(text).iter().enumerate() {
+                op::check()?;
+                if i > 0 {
+                    self.send_keys("{shift}{enter}")?;
+                }
+                if !line.is_empty() {
+                    Keyboard::new()
+                        .interval(15)
+                        .send_text(line)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = typed {
+            let _ = self.clear_box();
+            return Err(format!("No se pudo escribir en la caja: {e}"));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        // Verificación best-effort: la caja no siempre deja leer su contenido.
+        let written = edit
+            .get_pattern::<UIValuePattern>()
+            .and_then(|vp| vp.get_value())
+            .unwrap_or_default();
+        if !written.trim().is_empty() && !text_written(text, &written) {
+            let _ = self.clear_box();
+            return Err(format!(
+                "No se pudo verificar el texto en la caja (leído: '{}').",
+                crate::util::truncate(&written, 60)
+            ));
+        }
+        Ok(())
+    }
+
+    fn clear_box(&self) -> Result<(), String> {
+        self.send_keys("{ctrl}a")?;
+        self.send_keys("{del}")
     }
 
     pub fn press_enter(&self) -> Result<(), String> {
@@ -353,15 +449,13 @@ impl WaApp {
 
     /// ¿Algún texto de la cabecera del chat es exactamente el contacto?
     fn header_names_contact(&self, win: &UIElement, contact: &str) -> bool {
-        let bottom = header_bottom(win);
+        let (left, bottom) = (self.chat_left(win), self.header_bottom(win));
         [ControlType::Text, ControlType::Button, ControlType::Group]
             .into_iter()
             .flat_map(|ct| self.elements_of(win, ct, 25, 250))
             .any(|e| {
                 e.get_bounding_rectangle()
-                    .map(|r| {
-                        r.get_width() > 0 && r.get_left() >= CHAT_AREA_X && r.get_bottom() <= bottom
-                    })
+                    .map(|r| r.get_width() > 0 && r.get_left() >= left && r.get_bottom() <= bottom)
                     .unwrap_or(false)
                     && same_recipient(&name_of(&e), contact)
             })
@@ -370,6 +464,7 @@ impl WaApp {
     /// Grupos de mensaje visibles en el panel derecho (burbujas y estados de recibo),
     /// ordenados de arriba a abajo.
     fn message_groups(&self, win: &UIElement) -> Vec<MsgGroup> {
+        let left = self.chat_left(win);
         let groups = self.elements_of(win, ControlType::Group, 30, 3000);
         let mut out: Vec<MsgGroup> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -381,7 +476,7 @@ impl WaApp {
             let Ok(rect) = g.get_bounding_rectangle() else {
                 continue;
             };
-            if rect.get_left() < CHAT_AREA_X || rect.get_right() <= rect.get_left() {
+            if rect.get_left() < left || rect.get_right() <= rect.get_left() {
                 continue;
             }
             let n = collapse_ws(&name);
@@ -395,6 +490,7 @@ impl WaApp {
             out.push(MsgGroup {
                 name: n,
                 y: rect.get_top(),
+                x: (rect.get_left(), rect.get_right()),
                 el: g,
             });
         }
@@ -402,13 +498,57 @@ impl WaApp {
         out
     }
 
-    /// Último mensaje real del chat (sin contar los estados de recibo).
-    fn last_message_group(&self, win: &UIElement) -> Result<MsgGroup, String> {
-        self.message_groups(win)
-            .into_iter()
-            .rev()
-            .find(|g| !is_status_name(&g.name))
-            .ok_or_else(|| "No se encontraron mensajes en el chat.".to_string())
+    /// Mensajes visibles por campos, de arriba a abajo.
+    fn messages(&self, win: &UIElement) -> Vec<(Msg, MsgGroup)> {
+        let left = self.chat_left(win);
+        // La caja de mensaje ocupa el ancho del chat aunque haya un panel a la derecha.
+        let right = self
+            .message_edit(win)
+            .and_then(|e| e.get_bounding_rectangle().map_err(|e| e.to_string()))
+            .map(|r| r.get_right())
+            .unwrap_or(left);
+        let mut out: Vec<(Msg, MsgGroup)> = Vec::new();
+        for g in self.message_groups(win) {
+            if is_status_name(&g.name) {
+                // El recibo es un elemento aparte, justo debajo de su mensaje.
+                if let Some((m, _)) = out.last_mut() {
+                    m.estado = messages::receipt(&g.name).map(str::to_string);
+                    m.autor = Some("yo".to_string());
+                }
+                continue;
+            }
+            let mut m = messages::parse(&g.name);
+            m.autor = if m.estado.is_some() {
+                Some("yo".to_string())
+            } else {
+                guess_author((left, right), self.bubble(&g, (left, right))).map(str::to_string)
+            };
+            out.push((m, g));
+        }
+        out
+    }
+
+    /// Bordes de la burbuja. A veces el grupo ocupa toda la fila: entonces cuentan los de
+    /// sus textos.
+    fn bubble(&self, g: &MsgGroup, chat: (i32, i32)) -> (i32, i32) {
+        if (g.x.1 - g.x.0) * 10 < (chat.1 - chat.0) * 8 {
+            return g.x;
+        }
+        self.elements_of(&g.el, ControlType::Text, 8, 0)
+            .iter()
+            .filter_map(|e| e.get_bounding_rectangle().ok())
+            .filter(|r| r.get_width() > 0)
+            .map(|r| (r.get_left(), r.get_right()))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            .unwrap_or(g.x)
+    }
+
+    /// El mensaje que contiene `wanted` (tiene que haber solo uno a la vista), o el último.
+    fn find_message(&self, win: &UIElement, wanted: &str) -> Result<(Msg, MsgGroup), String> {
+        let mut all = self.messages(win);
+        let texts: Vec<&str> = all.iter().map(|(m, _)| m.texto.as_str()).collect();
+        let i = pick_message(&texts, wanted)?;
+        Ok(all.swap_remove(i))
     }
 
     /// Desplaza la conversación hacia arriba `pages` páginas.
@@ -418,6 +558,7 @@ impl WaApp {
         if pages == 0 {
             return Ok("none");
         }
+        let left = self.chat_left(win);
         let mut best: Option<(i64, UIScrollPattern)> = None;
         for e in self.all_descendants(win, 30, 3000) {
             let Ok(sp) = e.get_pattern::<UIScrollPattern>() else {
@@ -429,7 +570,7 @@ impl WaApp {
             let Ok(r) = e.get_bounding_rectangle() else {
                 continue;
             };
-            if r.get_width() <= 0 || r.get_left() < CHAT_AREA_X {
+            if r.get_width() <= 0 || r.get_left() < left {
                 continue;
             }
             let area = r.get_width() as i64 * r.get_height() as i64;
@@ -458,7 +599,8 @@ impl WaApp {
         Ok("pageup")
     }
 
-    /// Lee los últimos mensajes visibles del chat (Groups con hora en el panel derecho).
+    /// Lee los últimos mensajes visibles del chat: el texto y, tras [`messages::FIELDS_MARK`],
+    /// los mismos mensajes por campos.
     /// Con `scroll > 0` sube antes esa cantidad de páginas para leer mensajes anteriores.
     pub fn read_chat(&self, contact: &str, last: usize, scroll: usize) -> Result<String, String> {
         self.open_chat(contact)?;
@@ -468,20 +610,21 @@ impl WaApp {
         }
         std::thread::sleep(Duration::from_millis(500));
         let win = self.window()?;
-        let msgs: Vec<String> = self
-            .message_groups(&win)
-            .into_iter()
-            .filter(|g| !is_status_name(&g.name))
-            .map(|g| g.name)
-            .collect();
-        let take = last.max(1);
-        let start = msgs.len().saturating_sub(take);
-        let lines: Vec<String> = msgs[start..].to_vec();
-        if lines.is_empty() {
-            Ok("(sin mensajes visibles legibles)".to_string())
+        let mut list = self.messages(&win);
+        let start = list.len().saturating_sub(last.max(1));
+        let list = list.split_off(start);
+        let text = if list.is_empty() {
+            "(sin mensajes visibles legibles)".to_string()
         } else {
-            Ok(lines.join("\n"))
-        }
+            let names: Vec<&str> = list.iter().map(|(_, g)| g.name.as_str()).collect();
+            names.join("\n")
+        };
+        let fields: Vec<&Msg> = list.iter().map(|(m, _)| m).collect();
+        Ok(format!(
+            "{text}{}{}",
+            messages::FIELDS_MARK,
+            serde_json::json!(fields)
+        ))
     }
 
     /// Envía texto por la caja de mensaje. En `dry_run` escribe y borra sin enviar.
@@ -492,44 +635,19 @@ impl WaApp {
         let box_name = self.open_chat(contact)?;
         let win = self.window()?;
         let edit = self.message_edit(&win)?;
-        edit.set_focus().map_err(|e| e.to_string())?;
-        std::thread::sleep(Duration::from_millis(200));
-
-        // El composer de WhatsApp no acepta ValuePattern: se escribe con teclas.
-        // Si algo falla tras escribir, se limpia la caja antes de devolver el error.
-        let typed = self
-            .send_keys("{ctrl}a")
-            .and_then(|_| self.send_keys("{del}"))
-            .and_then(|_| self.type_text(text));
-        if let Err(e) = typed {
-            let _ = self.send_keys("{ctrl}a");
-            let _ = self.send_keys("{del}");
-            return Err(format!("No se pudo escribir en la caja: {e}"));
-        }
-        std::thread::sleep(Duration::from_millis(250));
-
-        // Verificación best-effort: el ValuePattern del composer suele ser de solo lectura.
-        if let Ok(vp) = edit.get_pattern::<UIValuePattern>() {
-            if let Ok(v) = vp.get_value() {
-                if !v.trim().is_empty() && !text_written(text, &v) {
-                    let _ = self.send_keys("{ctrl}a");
-                    let _ = self.send_keys("{del}");
-                    return Err(format!(
-                        "No se pudo verificar el texto en la caja (leído: '{}').",
-                        crate::util::truncate(&v, 60)
-                    ));
-                }
-            }
-        }
+        self.compose(&edit, text)?;
 
         if dry_run {
-            self.send_keys("{ctrl}a")?;
-            self.send_keys("{del}")?;
+            self.clear_box()?;
             return Ok(format!(
                 "DryRun: no enviado (texto borrado de la caja de '{box_name}')."
             ));
         }
 
+        if let Err(e) = op::check() {
+            let _ = self.clear_box();
+            return Err(e);
+        }
         // A partir de aquí no se reintenta por otra vía: el mensaje pudo salir.
         self.press_enter()
             .map_err(|e| format!("{MAYBE_SENT_PREFIX} falló Enter tras escribir el texto: {e}"))?;
@@ -541,7 +659,7 @@ impl WaApp {
 
     /// Botón de la cabecera del chat por etiqueta (Menu, Search…).
     fn header_button(&self, win: &UIElement, labels: &[&str]) -> Option<UIElement> {
-        let bottom = header_bottom(win);
+        let (left, bottom) = (self.chat_left(win), self.header_bottom(win));
         self.elements_of(win, ControlType::Button, 25, 400)
             .into_iter()
             .find(|b| {
@@ -549,7 +667,7 @@ impl WaApp {
                     return false;
                 };
                 r.get_width() > 0
-                    && r.get_left() >= CHAT_AREA_X
+                    && r.get_left() >= left
                     && r.get_top() <= bottom
                     && label_matches(&name_of(b), labels)
             })
@@ -557,7 +675,7 @@ impl WaApp {
 
     /// El bloque más ancho de la cabecera que no es un botón genérico (contacto/grupo).
     fn header_main_element(&self, win: &UIElement) -> Option<UIElement> {
-        let bottom = header_bottom(win);
+        let (left, bottom) = (self.chat_left(win), self.header_bottom(win));
         let mut best: Option<(i32, UIElement)> = None;
         for ct in [
             ControlType::Button,
@@ -569,7 +687,7 @@ impl WaApp {
                 let Ok(r) = e.get_bounding_rectangle() else {
                     continue;
                 };
-                if r.get_width() <= 0 || r.get_left() < CHAT_AREA_X || r.get_top() > bottom {
+                if r.get_width() <= 0 || r.get_left() < left || r.get_top() > bottom {
                     continue;
                 }
                 let n = name_of(&e);
@@ -617,9 +735,9 @@ impl WaApp {
         self.activate_element(&item).map(|_| ())
     }
 
-    /// Abre el menú del último mensaje: clic derecho en la burbuja o botón de opciones.
-    fn open_last_message_menu(&self, win: &UIElement) -> Result<(), String> {
-        let g = self.last_message_group(win)?;
+    /// Abre el menú de un mensaje: clic derecho en la burbuja o botón de opciones.
+    fn open_message_menu(&self, win: &UIElement, g: &MsgGroup) -> Result<(), String> {
+        op::check()?;
         let _ = g.el.right_click();
         std::thread::sleep(Duration::from_millis(500));
         if self.context_menu(win).is_some() {
@@ -647,7 +765,7 @@ impl WaApp {
                 return Ok(());
             }
         }
-        Err("No se pudo abrir el menú del último mensaje.".to_string())
+        Err("No se pudo abrir el menú del mensaje.".to_string())
     }
 
     /// ¿Algún descendiente del participante dice admin/administrador?
@@ -829,6 +947,7 @@ impl WaApp {
             .header_main_element(&win)
             .ok_or("No se encontró el encabezado del chat para abrir la info.")?;
         self.activate_element(&hdr)?;
+        let left = self.chat_left(&win);
         let rows = wait_until(WAIT_MS, 250, || {
             let mut list: Vec<(String, i32, bool)> = Vec::new();
             for ct in [ControlType::ListItem, ControlType::DataItem] {
@@ -837,7 +956,7 @@ impl WaApp {
                         continue;
                     };
                     let n = collapse_ws(&name_of(&e));
-                    if n.is_empty() || r.get_width() <= 0 || r.get_left() < CHAT_AREA_X {
+                    if n.is_empty() || r.get_width() <= 0 || r.get_left() < left {
                         continue;
                     }
                     let child_admin = self.has_admin_child(&e);
@@ -880,7 +999,7 @@ impl WaApp {
                 let n = name_of(b);
                 (n == "Close" || n == "Cerrar")
                     && b.get_bounding_rectangle()
-                        .map(|r| r.get_width() > 0 && r.get_left() >= CHAT_AREA_X)
+                        .map(|r| r.get_width() > 0 && r.get_left() >= left)
                         .unwrap_or(false)
             });
         match close {
@@ -922,17 +1041,13 @@ impl WaApp {
             .header_button(&win, &["Search", "Buscar"])
             .ok_or("No se encontró la lupa (Search) del header del chat.")?;
         self.activate_element(&btn)?;
-        let header = header_bottom(&win);
+        let (left, header) = (self.chat_left(&win), self.header_bottom(&win));
         let box_el = wait_until(5000, 200, || {
             self.elements_of(&win, ControlType::Edit, 12, 250)
                 .into_iter()
                 .find(|e| {
                     e.get_bounding_rectangle()
-                        .map(|r| {
-                            r.get_width() > 0
-                                && r.get_top() <= header
-                                && r.get_left() >= CHAT_AREA_X
-                        })
+                        .map(|r| r.get_width() > 0 && r.get_top() <= header && r.get_left() >= left)
                         .unwrap_or(false)
                 })
         })
@@ -954,7 +1069,7 @@ impl WaApp {
                     let n = collapse_ws(&name_of(&e));
                     if n.is_empty()
                         || r.get_width() <= 0
-                        || r.get_left() < CHAT_AREA_X
+                        || r.get_left() < left
                         || r.get_top() < header
                         || n.chars().count() > 300
                     {
@@ -989,31 +1104,44 @@ impl WaApp {
         }
     }
 
-    /// Responde citando el último mensaje. En `dry_run` escribe y descarta.
-    pub fn reply(&self, contact: &str, text: &str, dry_run: bool) -> Result<String, String> {
+    /// Responde citando el mensaje que contiene `wanted` (vacío = el último). En `dry_run`
+    /// escribe y descarta.
+    pub fn reply(
+        &self,
+        contact: &str,
+        text: &str,
+        wanted: &str,
+        dry_run: bool,
+    ) -> Result<String, String> {
         if text.trim().is_empty() {
             return Err("Falta el texto de la respuesta.".to_string());
         }
         self.open_chat(contact)?;
         let win = self.window()?;
-        self.open_last_message_menu(&win)?;
+        let (quoted, g) = self.find_message(&win, wanted)?;
+        self.open_message_menu(&win, &g)?;
         self.click_menu_item(&win, &["Reply", "Responder"])?;
         let edit = wait_until(6000, 200, || self.message_edit(&win).ok())
             .ok_or("No se encontró la caja de mensaje tras pulsar Responder.")?;
-        edit.set_focus().map_err(|e| e.to_string())?;
-        std::thread::sleep(Duration::from_millis(250));
-        self.set_text(&edit, text)?;
-        std::thread::sleep(Duration::from_millis(300));
-        if dry_run {
+        let ready = self.compose(&edit, text).and_then(|_| op::check());
+        if dry_run || ready.is_err() {
+            let _ = self.clear_box();
             let _ = self.send_keys("{esc}");
             let _ = self.send_keys("{esc}");
-            return Ok(format!("DryRun: respuesta a {contact} no enviada."));
+            ready?;
+            return Ok(format!(
+                "DryRun: respuesta a {contact} no enviada. Citaría {}.",
+                describe(&quoted)
+            ));
         }
         self.press_enter().map_err(|e| {
             format!("{MAYBE_SENT_PREFIX} falló Enter tras escribir la respuesta: {e}")
         })?;
         std::thread::sleep(Duration::from_millis(800));
-        Ok(format!("Respuesta enviada a {contact} (UIA)."))
+        Ok(format!(
+            "Respuesta enviada a {contact}, citando {} (UIA).",
+            describe(&quoted)
+        ))
     }
 
     /// Identificadores de los elementos visibles de unos tipos (para distinguir lo
@@ -1070,12 +1198,18 @@ impl WaApp {
         }
     }
 
-    /// Reenvía el último mensaje de `contact` al chat `target`. En `dry_run` elige y
+    /// Reenvía a `target` el mensaje de `contact` que contiene `wanted` (vacío = el último). En `dry_run` elige y
     /// comprueba el destinatario, y cierra el diálogo sin enviar.
     ///
     /// Solo usa elementos que aparecen con el diálogo (nunca la lista de chats de
     /// detrás) y exige una única fila con el nombre exacto de `target`.
-    pub fn forward(&self, contact: &str, target: &str, dry_run: bool) -> Result<String, String> {
+    pub fn forward(
+        &self,
+        contact: &str,
+        target: &str,
+        wanted: &str,
+        dry_run: bool,
+    ) -> Result<String, String> {
         let target = target.trim().trim_start_matches('@');
         if target.is_empty() {
             return Err("Falta el chat destino del reenvío.".to_string());
@@ -1093,7 +1227,8 @@ impl WaApp {
                 ControlType::Text,
             ],
         );
-        self.open_last_message_menu(&win)?;
+        let (message, g) = self.find_message(&win, wanted)?;
+        self.open_message_menu(&win, &g)?;
         self.click_menu_item(&win, &["Forward", "Reenviar"])?;
         let search = wait_until(8000, 200, || {
             self.new_elements(&win, ControlType::Edit, &before)
@@ -1108,7 +1243,7 @@ impl WaApp {
         if dry_run || result.is_err() {
             self.close_forward_dialog(&search);
         }
-        result
+        result.map(|t| format!("{t} Mensaje: {}.", describe(&message)))
     }
 
     fn forward_in_dialog(
@@ -1121,6 +1256,7 @@ impl WaApp {
     ) -> Result<String, String> {
         self.set_text_keys(search, target)?;
         let area = search.get_bounding_rectangle().map_err(|e| e.to_string())?;
+        let margin = (80.0 * self.scale(win)) as i32;
         // Espera a ver al mismo destinatario, sin ambigüedad, en 3 sondeos seguidos.
         let mut problem = String::new();
         let mut last = String::new();
@@ -1141,8 +1277,8 @@ impl WaApp {
                             .map(|r| {
                                 let center = (r.get_left() + r.get_right()) / 2;
                                 r.get_top() >= area.get_bottom()
-                                    && center >= area.get_left() - 80
-                                    && center <= area.get_right() + 80
+                                    && center >= area.get_left() - margin
+                                    && center <= area.get_right() + margin
                             })
                             .unwrap_or(false)
                     })
@@ -1215,63 +1351,155 @@ impl WaApp {
                 "DryRun: destinatario '{target}' comprobado; no se reenvió nada."
             ));
         }
+        op::check()?;
         // A partir de aquí no se reintenta: el mensaje pudo salir.
         self.activate_element(&send)
             .map_err(|e| format!("{MAYBE_SENT_PREFIX} falló el botón de reenviar: {e}"))?;
         wait_until(6000, 200, || (!is_visible(search)).then_some(())).ok_or_else(|| {
             format!("{MAYBE_SENT_PREFIX} el diálogo de reenvío a '{target}' sigue abierto; revisa el chat antes de repetir.")
         })?;
-        Ok(format!("Último mensaje reenviado a {target} (UIA)."))
+        Ok(format!("Reenviado a {target} (UIA)."))
     }
 
-    /// Borra el último mensaje. En `dry_run` abre el diálogo y lo cancela.
-    pub fn delete_message(&self, contact: &str, dry_run: bool) -> Result<String, String> {
+    /// Borra el mensaje que contiene `wanted`. En `dry_run` (con `wanted` vacío, el último)
+    /// dice cuál es y de quién, abre el diálogo y lo cancela.
+    pub fn delete_message(
+        &self,
+        contact: &str,
+        wanted: &str,
+        dry_run: bool,
+    ) -> Result<String, String> {
+        if !dry_run && wanted.trim().is_empty() {
+            return Err("Falta el texto del mensaje que se va a borrar.".to_string());
+        }
         self.open_chat(contact)?;
         let win = self.window()?;
-        self.open_last_message_menu(&win)?;
+        let (message, g) = self.find_message(&win, wanted)?;
+        self.open_message_menu(&win, &g)?;
         self.click_menu_item(&win, &["Delete", "Eliminar"])?;
         std::thread::sleep(Duration::from_millis(400));
+        let cancel = || {
+            let _ = self.send_keys("{esc}");
+            let _ = self.send_keys("{esc}");
+        };
         if dry_run {
-            let _ = self.send_keys("{esc}");
-            let _ = self.send_keys("{esc}");
-            return Ok(format!("DryRun: no se borró nada del chat {contact}."));
+            cancel();
+            return Ok(format!(
+                "DryRun: no se borró nada. En el chat {contact} se borraría {}.",
+                describe(&message)
+            ));
         }
-        if let Some(radio) = wait_until(3000, 200, || {
-            self.elements_of(&win, ControlType::RadioButton, 20, 250)
+        // Según la versión, "para todos" es una opción que se marca o un botón.
+        let everyone = ["Delete for everyone", "Eliminar para todos"];
+        let find = |ct: ControlType, labels: &[&str]| {
+            self.elements_of(&win, ct, 20, 250)
                 .into_iter()
-                .find(|e| {
-                    label_matches(&name_of(e), &["Delete for everyone", "Eliminar para todos"])
-                })
-        }) {
-            let _ = self.activate_element(&radio);
+                .find(|e| label_matches(&name_of(e), labels))
+        };
+        let mut for_all = false;
+        let mut confirm = None;
+        wait_until(3000, 200, || {
+            confirm = find(ControlType::Button, &everyone);
+            for_all = confirm.is_some();
+            if let Some(radio) = find(ControlType::RadioButton, &everyone) {
+                for_all = self.activate_element(&radio).is_ok();
+            }
+            for_all.then_some(())
+        });
+        let confirm = confirm.or_else(|| {
+            wait_until(4000, 200, || {
+                self.elements_of(&win, ControlType::Button, 20, 250)
+                    .into_iter()
+                    .find(|e| {
+                        ["Delete", "Eliminar", "Delete for me", "Eliminar para mí"]
+                            .contains(&name_of(e).trim())
+                    })
+            })
+        });
+        let Some(confirm) = confirm else {
+            cancel();
+            return Err("No apareció el diálogo de confirmación de borrado.".to_string());
+        };
+        if let Err(e) = op::check() {
+            cancel();
+            return Err(e);
         }
-        let confirm = wait_until(4000, 200, || {
-            self.elements_of(&win, ControlType::Button, 20, 250)
-                .into_iter()
-                .find(|e| {
-                    let n = name_of(e);
-                    n == "Delete" || n == "Eliminar"
-                })
-        })
-        .ok_or("No apareció el diálogo de confirmación de borrado.")?;
         self.activate_element(&confirm)?;
         std::thread::sleep(Duration::from_millis(800));
-        Ok("Último mensaje borrado (UIA).".to_string())
+        Ok(format!(
+            "Borrado {} {} (UIA).",
+            if for_all {
+                "para todos"
+            } else {
+                "solo para ti"
+            },
+            describe(&message)
+        ))
     }
+
+    /// Filas de chat tal como las nombra WhatsApp, con el contador de no leídos.
+    pub fn raw_chats(&self) -> Result<String, String> {
+        let win = self.window()?;
+        let rows: Vec<String> = self
+            .chat_row_names(&win)
+            .iter()
+            .map(|n| collapse_ws(n))
+            .filter(|n| has_row_stamp(n))
+            .collect();
+        if rows.is_empty() {
+            return Err("No se encontraron chats visibles en la lista.".to_string());
+        }
+        Ok(rows.join("\n"))
+    }
+
+    /// Esqueleto de la ventana, sin textos ni nombres: qué piezas que este programa
+    /// necesita están presentes y cuántos elementos hay de cada tipo.
+    pub fn snapshot(&self) -> Result<String, String> {
+        let win = self.window()?;
+        let mut kinds = std::collections::BTreeMap::new();
+        for e in self.all_descendants(&win, 30, 3000) {
+            if let Ok(ct) = e.get_control_type() {
+                *kinds.entry(format!("{ct:?}")).or_insert(0u32) += 1;
+            }
+        }
+        let rows = self.chat_row_names(&win);
+        let v = serde_json::json!({
+            "piezas": {
+                "buscador": self.edits(&win)?.iter().any(|e| is_search_label(&name_of(e))),
+                "filasDeChat": !rows.is_empty(),
+                "filasConHora": rows.iter().any(|n| has_row_stamp(n)),
+                "cajaDeMensaje": self.edits(&win)?.iter().any(|e| is_compose_label(&name_of(e))),
+                "menuDelChat": self.header_button(&win, CHAT_MENU_LABELS).is_some(),
+                "mensajesConHora": !self.message_groups(&win).is_empty(),
+            },
+            "tipos": kinds,
+        });
+        Ok(v.to_string())
+    }
+}
+
+/// Mensaje para enseñar: de quién es y qué dice.
+fn describe(m: &Msg) -> String {
+    let who = match m.autor.as_deref() {
+        Some("yo") => "tu mensaje",
+        Some(_) => "el mensaje del contacto",
+        None => "el mensaje (autor sin determinar)",
+    };
+    let time = m.hora.as_deref().map(|h| format!(" de las {h}"));
+    format!(
+        "{who}{}: «{}»",
+        time.unwrap_or_default(),
+        crate::util::truncate(&m.texto, 120)
+    )
 }
 
 /// Grupo de mensaje visible (burbuja con hora) del panel derecho.
 struct MsgGroup {
     name: String,
     y: i32,
+    /// Bordes izquierdo y derecho.
+    x: (i32, i32),
     el: UIElement,
-}
-
-/// Borde inferior aproximado de la cabecera del chat.
-fn header_bottom(win: &UIElement) -> i32 {
-    win.get_bounding_rectangle()
-        .map(|r| r.get_top() + HEADER_HEIGHT)
-        .unwrap_or(HEADER_HEIGHT)
 }
 
 /// ¿El elemento sigue en pantalla? (los ya destruidos fallan al leer su rectángulo)
@@ -1328,6 +1556,28 @@ fn process_name(_pid: u32) -> Option<String> {
     None
 }
 
+/// Puntos por pulgada de la pantalla de una ventana (96 = 100 %).
+#[cfg(windows)]
+fn window_dpi(handle: isize) -> u32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDpiForWindow(window: isize) -> u32;
+        fn GetDpiForSystem() -> u32;
+    }
+    let dpi = unsafe { GetDpiForWindow(handle) };
+    let dpi = if dpi == 0 {
+        unsafe { GetDpiForSystem() }
+    } else {
+        dpi
+    };
+    dpi.clamp(96, 480)
+}
+
+#[cfg(not(windows))]
+fn window_dpi(_handle: isize) -> u32 {
+    96
+}
+
 /// Rutas típicas de WhatsApp.exe para el respaldo Win32 (mismas que wa.ps1).
 fn wa_exe_candidates() -> Vec<String> {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -1353,9 +1603,121 @@ fn wa_exe_candidates() -> Vec<String> {
     out
 }
 
-/// Normaliza un nombre para comparar: minúsculas, sin acentos ni espacios.
+/// Normaliza un nombre para comparar: minúsculas, sin acentos, signos ni espacios.
+/// Conserva las letras de cualquier alfabeto ("Анна", "日本").
 pub fn normalize_name(s: &str) -> String {
-    crate::util::fold(s)
+    name_words(s).concat()
+}
+
+/// Preferencia de una ventana titulada «WhatsApp» según su programa (menor es mejor);
+/// `None` si no es WhatsApp. Misma regla que `Get-WaWindowRank` en wa.ps1.
+pub fn wa_window_rank(process: Option<&str>, title: &str) -> Option<u8> {
+    let title = title.trim();
+    // "(3) WhatsApp": contador de mensajes sin leer.
+    let bare = match title.strip_prefix('(').and_then(|t| t.split_once(") ")) {
+        Some((n, rest)) if n.chars().all(|c| c.is_ascii_digit()) => rest,
+        _ => title,
+    };
+    let exact = ["WhatsApp", "WhatsApp Web", "WhatsApp Business"].contains(&bare);
+    match process.map(str::to_lowercase).as_deref() {
+        Some("msedgewebview2") => Some(0),
+        Some("whatsapp.root") => Some(1),
+        Some("whatsapp") => Some(2),
+        Some("applicationframehost") if exact => Some(3),
+        Some("msedge" | "chrome" | "brave" | "firefox" | "opera" | "vivaldi") if exact => Some(4),
+        // Windows no dijo de quién es: solo vale si el título no deja dudas.
+        None if exact => Some(5),
+        _ => None,
+    }
+}
+
+/// Dónde empieza el chat: el borde derecho de las filas de la lista. Sin filas en la mitad
+/// izquierda es una estimación (`false`).
+pub fn chat_area_left(window: (i32, i32), scale: f64, rows: &[(i32, i32)]) -> (i32, bool) {
+    let (left, right) = window;
+    let width = (right - left).max(0);
+    let row = rows
+        .iter()
+        .filter(|(a, b)| b > a && *a < left + width / 2 && *b <= left + width * 3 / 4)
+        .min_by_key(|(a, _)| *a);
+    match row {
+        Some((_, end)) => (*end, true),
+        None => (left + ((350.0 * scale) as i32).min(width * 2 / 5), false),
+    }
+}
+
+/// Autor de un mensaje según a qué lado del chat está su burbuja; `None` si no es claro.
+pub fn guess_author(chat: (i32, i32), bubble: (i32, i32)) -> Option<&'static str> {
+    let (left, right) = ((bubble.0 - chat.0).max(0), (chat.1 - bubble.1).max(0));
+    if chat.1 <= chat.0 || bubble.1 <= bubble.0 {
+        None
+    } else if left * 2 < right {
+        Some("contacto")
+    } else if right * 2 < left {
+        Some("yo")
+    } else {
+        None
+    }
+}
+
+/// Mensaje que contiene `wanted`; vacío = el último. Si hay varios es un error, salvo que
+/// solo uno sea exactamente ese texto.
+pub fn pick_message(texts: &[&str], wanted: &str) -> Result<usize, String> {
+    if texts.is_empty() {
+        return Err("No se encontraron mensajes en el chat.".to_string());
+    }
+    if wanted.trim().is_empty() {
+        return Ok(texts.len() - 1);
+    }
+    let flat = |s: &str| collapse_ws(s).to_lowercase();
+    let w = flat(wanted);
+    let find = |test: &dyn Fn(&str) -> bool| -> Vec<usize> {
+        (0..texts.len())
+            .filter(|i| test(&flat(texts[*i])))
+            .collect()
+    };
+    let hits = find(&|t| t.contains(&w));
+    let exact = find(&|t| t == w);
+    match (hits.as_slice(), exact.as_slice()) {
+        ([], _) => Err(format!(
+            "Ningún mensaje a la vista contiene «{}».",
+            crate::util::truncate(wanted, 80)
+        )),
+        ([i], _) | (_, [i]) => Ok(*i),
+        _ => Err(format!(
+            "Hay {} mensajes a la vista que contienen «{}»: indica un fragmento que solo tenga uno.",
+            hits.len(),
+            crate::util::truncate(wanted, 80)
+        )),
+    }
+}
+
+/// Líneas que se teclean por separado. Un tabulador movería el foco: va como espacios.
+pub fn typing_lines(text: &str) -> Vec<String> {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ")
+        .split('\n')
+        .map(|l| l.chars().filter(|c| !c.is_control()).collect())
+        .collect()
+}
+
+/// ¿Es el nombre del buscador de chats?
+pub fn is_search_label(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.starts_with("search or start a new chat") || n.contains("buscar un chat")
+}
+
+/// ¿Es el nombre de la caja de mensaje?
+pub fn is_compose_label(name: &str) -> bool {
+    let n = name.to_lowercase();
+    [
+        "type a message",
+        "escribir un mensaje",
+        "escribe un mensaje",
+    ]
+    .iter()
+    .any(|p| n.starts_with(p))
 }
 
 /// ¿El texto contiene el contacto esperado? Misma semántica que `Test-NameMatch`
@@ -1363,7 +1725,12 @@ pub fn normalize_name(s: &str) -> String {
 pub fn name_matches(haystack: &str, needle: &str) -> bool {
     let h = normalize_name(haystack);
     let n = normalize_name(needle.trim_start_matches('@'));
-    if h.is_empty() || n.is_empty() {
+    if n.is_empty() {
+        // Solo emojis o símbolos: se buscan tal cual.
+        let raw = needle.trim().trim_start_matches('@');
+        return !raw.is_empty() && haystack.contains(raw);
+    }
+    if h.is_empty() {
         return false;
     }
     if h.contains(&n) {
@@ -1754,6 +2121,7 @@ fn strip_unread_prefix(s: &str) -> &str {
         "mensaje no leido",
         "mensajes sin leer",
         "mensaje sin leer",
+        "mensajes sin abrir",
         "mensajes nuevos",
         "mensaje nuevo",
         "unread messages",
@@ -2086,7 +2454,7 @@ pub fn wait_until<T>(
         if let Some(v) = f() {
             return Some(v);
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || crate::op::check().is_err() {
             return None;
         }
         std::thread::sleep(Duration::from_millis(interval_ms.max(1)));
@@ -2717,6 +3085,74 @@ mod tests {
         assert_eq!(search_hits(&rows, "ana"), vec!["Ana 5:00".to_string()]);
         assert!(search_hits(&rows, "zzz").is_empty());
         assert!(search_hits(&[], "x").is_empty());
+    }
+
+    #[test]
+    fn la_ventana_se_elige_por_su_programa() {
+        let rank = |p, t| wa_window_rank(Some(p), t);
+        assert_eq!(rank("msedgewebview2", "WhatsApp Business"), Some(0));
+        assert!(rank("WhatsApp.Root", "WhatsApp") < rank("chrome", "(3) WhatsApp"));
+        assert!(rank("chrome", "WhatsApp Web").is_some());
+        for (p, t) in [
+            ("chrome", "Cómo usar WhatsApp - Google Chrome"),
+            ("WINWORD", "Manual de WhatsApp.docx - Word"),
+            ("explorer", "WhatsApp"),
+        ] {
+            assert_eq!(rank(p, t), None, "{p}: {t}");
+        }
+        assert!(wa_window_rank(None, "WhatsApp").is_some());
+        assert!(wa_window_rank(None, "WhatsApp - notas").is_none());
+    }
+
+    #[test]
+    fn el_chat_empieza_donde_acaba_la_lista() {
+        // Ventana en el segundo monitor, y lista más ancha de lo habitual.
+        let rows = [(1984, 2520), (1984, 2520)];
+        assert_eq!(chat_area_left((1920, 3840), 1.0, &rows), (2520, true));
+        // Sin lista, estimación relativa a la ventana y a la escala.
+        assert_eq!(chat_area_left((1920, 3840), 1.0, &[]), (2270, false));
+        assert_eq!(chat_area_left((0, 2560), 2.0, &[]), (700, false));
+        // Una fila que ocupa el chat no es la lista.
+        assert!(!chat_area_left((0, 1000), 1.0, &[(400, 990)]).1);
+    }
+
+    #[test]
+    fn el_autor_sale_del_lado_de_la_burbuja() {
+        let chat = (400, 1400);
+        assert_eq!(guess_author(chat, (440, 700)), Some("contacto"));
+        assert_eq!(guess_author(chat, (1100, 1360)), Some("yo"));
+        assert_eq!(guess_author(chat, (450, 1350)), None);
+        assert_eq!(guess_author((400, 400), (440, 700)), None);
+    }
+
+    #[test]
+    fn mensaje_concreto_sin_adivinar() {
+        let texts = ["ok", "te paso el precio", "ok gracias", "¿precio final?"];
+        assert_eq!(pick_message(&texts, ""), Ok(3));
+        assert_eq!(pick_message(&texts, "PASO el  precio"), Ok(1));
+        assert_eq!(pick_message(&texts, "ok"), Ok(0), "uno es exacto");
+        assert!(pick_message(&texts, "precio")
+            .unwrap_err()
+            .contains("Hay 2"));
+        assert!(pick_message(&texts, "factura").is_err());
+        assert!(pick_message(&["ok", "ok"], "ok").is_err());
+        assert!(pick_message(&[], "").is_err());
+    }
+
+    #[test]
+    fn los_saltos_de_linea_no_son_intro() {
+        assert_eq!(typing_lines("a\r\nb\rc\n\nd"), ["a", "b", "c", "", "d"]);
+        assert_eq!(typing_lines("uno\tdos\u{8}"), ["uno    dos"]);
+    }
+
+    #[test]
+    fn busca_en_otros_alfabetos_y_por_emoji() {
+        assert!(name_matches("Анна Иванова 10:30", "анна"));
+        assert!(name_matches("山田太郎 ayer", "山田"));
+        assert!(!name_matches("Анна", "Борис"));
+        assert!(name_matches("Tienda 🌸 10:30", "🌸"));
+        assert!(!name_matches("Tienda 10:30", "🌸"));
+        assert!(!name_matches("Ana", "@"));
     }
 
     #[test]

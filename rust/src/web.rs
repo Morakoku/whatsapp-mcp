@@ -325,6 +325,19 @@ async function __useHere() {
   return false;
 }
 await __useHere();
+// Los saltos de línea van con Shift+Enter: un Enter suelto enviaría el mensaje a medias.
+async function __type(text) {
+  const lines = String(text).split(/\r\n|\r|\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (i) await page.keyboard.press('Shift+Enter');
+    if (lines[i]) await page.keyboard.insertText(lines[i]);
+  }
+}
+// ¿El chat muestra el texto? Sin contar espacios ni saltos, que cambian al pintarse.
+const __shows = (text) => page.evaluate((t) => {
+  const flat = (s) => String(s || '').replace(/\s+/g, '');
+  return flat((document.querySelector('#main') || {}).innerText).includes(flat(t));
+}, text);
 "#
 }
 
@@ -449,8 +462,8 @@ console.log('DryRun: respuesta citada escrita y descartada.');"#
     } else {
         r#"await page.keyboard.press('Enter');
 await __sleep(900);
-const verifiedOk = await page.evaluate((t) => ((document.querySelector('#main') || {}).innerText || '').includes(t), __TEXT__);
-if (!verifiedOk) throw new Error('Respuesta enviada pero no verificada en pantalla');
+const verifiedOk = await __shows(__TEXT__);
+if (!verifiedOk) throw new Error('[pudo enviarse] Respuesta enviada pero no verificada en pantalla');
 console.log('Respuesta enviada a ' + __TO__);"#
     };
     let tpl = r#"
@@ -473,7 +486,7 @@ await replyItem.click();
 await __sleep(500);
 const composeBox = page.locator('footer [contenteditable="true"], footer [role="textbox"]').first();
 await composeBox.click();
-await page.keyboard.insertText(__TEXT__);
+await __type(__TEXT__);
 __FINAL__
 "#;
     format!(
@@ -547,6 +560,120 @@ console.log('Descarga iniciada' + (ariaLabel ? ' (' + ariaLabel + ')' : '') + '.
         )
 }
 
+/// Últimos `last` mensajes del chat por campos; con `since`/`until` (AAAA-MM-DD) sube por el
+/// historial y devuelve solo los de esas fechas.
+pub fn script_read_chat(to: &str, last: i64, since: &str, until: &str) -> String {
+    let tpl = r#"
+await __sleep(900);
+const __since = __SINCE__, __until = __UNTIL__;
+const __read = () => page.evaluate(() => {
+  // El orden día/mes depende del idioma de WhatsApp; un número mayor que 12 lo aclara.
+  const lang = document.documentElement.lang || navigator.language;
+  const parts = new Intl.DateTimeFormat(lang).formatToParts(new Date(2000, 0, 2)).map(p => p.type);
+  let dayFirst = parts.indexOf('day') < parts.indexOf('month');
+  const els = [...document.querySelectorAll('#main .copyable-text[data-pre-plain-text]')];
+  const pres = els.map(e => (e.getAttribute('data-pre-plain-text') || '').match(/^\[([^\],]+),\s*([^\]]+)\]\s*(.*?):?\s*$/));
+  for (const p of pres) {
+    const n = p ? (p[1] + ' ' + p[2]).match(/(\d{1,2})[\/.-](\d{1,2})[\/.-]\d{2,4}/) : null;
+    if (n && +n[1] > 12) dayFirst = true;
+    if (n && +n[2] > 12) dayFirst = false;
+  }
+  return els.map((e, i) => {
+    const p = pres[i];
+    const both = p ? [p[1], p[2]] : ['', ''];
+    const d = both.join(' ').match(/(\d{1,4})[\/.-](\d{1,2})[\/.-](\d{1,4})/);
+    let fecha = null;
+    if (d) {
+      const [y, m, day] = d[1].length === 4 ? [d[1], d[2], d[3]] : dayFirst ? [d[3], d[2], d[1]] : [d[3], d[1], d[2]];
+      fecha = (y.length === 2 ? '20' + y : y) + '-' + m.padStart(2, '0') + '-' + day.padStart(2, '0');
+    }
+    const own = !!e.closest('.message-out');
+    const box = e.closest('.message-out, .message-in') || e;
+    const icon = [...box.querySelectorAll('[data-icon]')].map(x => x.getAttribute('data-icon')).find(x => /check|msg-time/.test(x)) || '';
+    const estado = !own ? null : /dblcheck-ack|read/.test(icon) ? 'leído' : /dblcheck/.test(icon) ? 'entregado' : /check/.test(icon) ? 'enviado' : null;
+    return {
+      autor: own ? 'yo' : e.closest('.message-in') ? 'contacto' : null,
+      nombre: p ? p[3] : null,
+      fecha,
+      hora: both.find(x => /\d{1,2}:\d{2}/.test(x)) || null,
+      texto: (e.innerText || '').replace(/\n+/g, ' ').trim().slice(0, 2000),
+      estado
+    };
+  });
+});
+let msgs = await __read();
+for (let i = 0; __since && i < 25; i++) {
+  const oldest = (msgs.find(m => m.fecha) || {}).fecha;
+  if (!oldest || oldest < __since) break;
+  const before = msgs.length;
+  await page.evaluate(() => {
+    let e = document.querySelector('#main .copyable-text[data-pre-plain-text]');
+    if (e) e.scrollIntoView();
+    while (e && !(e.scrollHeight > e.clientHeight + 50 && /auto|scroll/.test(getComputedStyle(e).overflowY))) e = e.parentElement;
+    if (e) e.scrollTop = 0;
+  });
+  await __sleep(1200);
+  msgs = await __read();
+  if (msgs.length <= before && i > 2) break;
+}
+if (__since) msgs = msgs.filter(m => m.fecha && m.fecha >= __since);
+if (__until) msgs = msgs.filter(m => m.fecha && m.fecha <= __until);
+console.log(JSON.stringify(msgs.filter(m => m.texto).slice(-__LAST__)));
+"#;
+    format!("{}{}", js_prelude(), js_open_chat(to))
+        + &render_template(
+            tpl,
+            &[
+                ("SINCE", js_str(since)),
+                ("UNTIL", js_str(until)),
+                ("LAST", last.to_string()),
+            ],
+        )
+}
+
+/// Clientes cuyo último mensaje es suyo y lleva `days` días o más sin respuesta.
+pub fn script_unanswered(days: f64) -> String {
+    let tpl = r#"
+const res = await page.evaluate(async (days) => {
+  const open = (n) => new Promise((res, rej) => { const q = indexedDB.open(n); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  const req = (q) => new Promise((res, rej) => { q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  const db = await open('model-storage');
+  const contacts = await req(db.transaction('contact', 'readonly').objectStore('contact').getAll());
+  const chats = await req(db.transaction('chat', 'readonly').objectStore('chat').getAll());
+  const last = new Map();
+  let seen = 0;
+  await new Promise((res, rej) => {
+    const q = db.transaction('message', 'readonly').objectStore('message').openCursor();
+    q.onerror = () => rej(q.error);
+    q.onsuccess = () => {
+      const c = q.result;
+      if (!c) return res();
+      // El id es true_/false_ (propio o recibido) + chat + código.
+      const id = String((c.value && c.value.id) || c.key);
+      const m = id.match(/^(true|false)_([^_]+@(?:c\.us|s\.whatsapp\.net|lid))_/);
+      const t = Number(c.value && c.value.t) || 0;
+      if (m && t) {
+        seen++;
+        const old = last.get(m[2]);
+        if (!old || t > old.t) last.set(m[2], { t, own: m[1] === 'true' });
+      }
+      c.continue();
+    };
+  });
+  db.close();
+  if (!seen) throw new Error('WhatsApp Web no tiene mensajes guardados en este navegador, o cambió su formato.');
+  const names = new Map();
+  for (const c of contacts) for (const k of [c.id, c.accountLid, c.phoneNumber]) if (k && (c.name || c.pushname)) names.set(String(k), c.name || c.pushname);
+  for (const c of chats) if (c.name) names.set(String(c.id), c.name);
+  const now = Date.now() / 1000;
+  return [...last].filter(([, m]) => !m.own && now - m.t >= days * 86400).sort((a, b) => a[1].t - b[1].t).slice(0, 200)
+    .map(([id, m]) => ({ id, nombre: names.get(id) || null, ultimoMensaje: new Date(m.t * 1000).toISOString(), dias: Math.floor((now - m.t) / 86400) }));
+}, __DAYS__);
+console.log(JSON.stringify(res, null, 1));
+"#;
+    render_template(tpl, &[("DAYS", days.to_string())])
+}
+
 /// Lee los contactos de la base local de WhatsApp Web y los devuelve en JSON.
 pub fn script_export_contacts() -> &'static str {
     r#"
@@ -582,8 +709,8 @@ console.log('DryRun: archivo adjuntado y descartado (no enviado).');"#
         r#"const sendBtn = page.locator(__SEND_SEL__).last();
 if (await sendBtn.isVisible().catch(() => false)) await sendBtn.click(); else await page.keyboard.press('Enter');
 await __sleep(1500);
-const verifiedOk = await page.evaluate((name) => ((document.querySelector('#main') || {}).innerText || '').includes(name), __NAME__);
-if (!verifiedOk) throw new Error('Adjunto enviado pero no se pudo verificar en pantalla');
+const verifiedOk = await __shows(__NAME__);
+if (!verifiedOk) throw new Error('[pudo enviarse] Adjunto enviado pero no se pudo verificar en pantalla');
 console.log('Archivo enviado y verificado a ' + __TO__);"#
             .to_string()
     };
@@ -609,7 +736,7 @@ await __sleep(1500);
 if (__CAPTION__) {
   const capBox = page.locator('[contenteditable="true"]').last();
   await capBox.click().catch(() => {});
-  await page.keyboard.insertText(__CAPTION__);
+  await __type(__CAPTION__);
   await __sleep(300);
 }
 __FINAL__

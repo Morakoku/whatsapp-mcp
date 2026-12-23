@@ -3,20 +3,20 @@
 use serde_json::Value;
 use std::path::PathBuf;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct QuietHours {
     pub enabled: bool,
     pub start: i32,
     pub end: i32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Timeouts {
     pub app_ms: u64,
     pub browse_ms: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AuditCfg {
     pub max_bytes: u64,
     pub keep_files: usize,
@@ -24,7 +24,7 @@ pub struct AuditCfg {
     pub encrypt: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// `wa-config.json` existe pero no se entiende: los envíos reales se bloquean,
     /// porque la lista blanca y los límites quedarían desactivados sin avisar.
@@ -43,6 +43,14 @@ pub struct Config {
     pub privacy_mode: bool,
     /// `wawebMaxFileBytes`: tamaño máximo para waweb_send_file (el archivo se incrusta en el script).
     pub waweb_max_file_bytes: u64,
+    /// `readOnly` / `--read-only` / `WA_READ_ONLY=1`: solo leer; nada que cambie WhatsApp.
+    pub read_only: bool,
+    /// `exports.encrypt`: cifra con DPAPI los chats exportados.
+    pub exports_encrypt: bool,
+    /// `exports.keepDays`: borra las exportaciones más antiguas (0 = no borrar).
+    pub exports_keep_days: u64,
+    /// `transcribe`: programa local que convierte audio en texto y sus argumentos.
+    pub transcribe: Vec<String>,
 }
 
 impl Default for Config {
@@ -51,7 +59,9 @@ impl Default for Config {
             problem: None,
             allowlist: Vec::new(),
             allowed_roots: Vec::new(),
-            cooldown_hours_per_contact: 6.0,
+            // Sin espera: con 6 h no se podía mantener una conversación. El límite diario
+            // sigue activo y las campañas tienen su propia espera de días.
+            cooldown_hours_per_contact: 0.0,
             daily_limit_per_contact: 30,
             min_send_interval_ms: 2000,
             quiet_hours: QuietHours {
@@ -71,6 +81,10 @@ impl Default for Config {
             no_send: false,
             privacy_mode: false,
             waweb_max_file_bytes: 16 * 1024 * 1024,
+            read_only: false,
+            exports_encrypt: false,
+            exports_keep_days: 0,
+            transcribe: Vec::new(),
         }
     }
 }
@@ -129,7 +143,7 @@ fn wrong_type(root: &Value) -> Option<String> {
             .unwrap_or(false)
     };
     type Rule<'a> = (&'a str, &'a dyn Fn(&Value) -> bool, &'a str);
-    let rules: [Rule; 9] = [
+    let rules: [Rule; 13] = [
         ("/allowlist", &texts, "una lista de textos"),
         ("/allowedRoots", &texts, "una lista de textos"),
         ("/cooldownHoursPerContact", &Value::is_number, "un número"),
@@ -139,6 +153,10 @@ fn wrong_type(root: &Value) -> Option<String> {
         ("/quietHours/enabled", &Value::is_boolean, "true o false"),
         ("/quietHours/start", &Value::is_i64, "una hora entera"),
         ("/quietHours/end", &Value::is_i64, "una hora entera"),
+        ("/readOnly", &Value::is_boolean, "true o false"),
+        ("/privacyMode", &Value::is_boolean, "true o false"),
+        ("/audit/encrypt", &Value::is_boolean, "true o false"),
+        ("/transcribe", &texts, "una lista de textos"),
     ];
     rules.iter().find_map(|(path, valid, expected)| {
         let v = root.pointer(path)?;
@@ -147,6 +165,100 @@ fn wrong_type(root: &Value) -> Option<String> {
             format!("\"{key}\" debe ser {expected}")
         })
     })
+}
+
+/// Opción activada por variable de entorno (1/true/yes/on) o argumento.
+pub fn flag(env: &str, arg: &str) -> bool {
+    let on = |v: String| {
+        matches!(
+            v.trim().to_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    };
+    std::env::var(env).map(on).unwrap_or(false) || std::env::args().any(|a| a == arg)
+}
+
+/// Configuración vigente, que se relee sin reiniciar el servidor.
+///
+/// Cada cambio del archivo deja en memoria la versión anterior (unos cientos de bytes):
+/// a cambio, una operación en curso conserva la suya y leerla no necesita bloqueos.
+pub struct Live {
+    current: std::sync::RwLock<&'static Config>,
+    from_disk: bool,
+}
+
+impl Live {
+    /// — `from_disk`: si [`Live::refresh`] debe releer `wa-config.json`.
+    pub fn new(cfg: Config, from_disk: bool) -> Self {
+        Live {
+            current: std::sync::RwLock::new(Box::leak(Box::new(cfg))),
+            from_disk,
+        }
+    }
+
+    /// Relee el archivo y aplica los cambios, si los hay.
+    pub fn refresh(&self) {
+        if self.from_disk {
+            self.set(load());
+        }
+    }
+
+    fn set(&self, cfg: Config) {
+        if cfg != **self {
+            *self.current.write().unwrap_or_else(|e| e.into_inner()) = Box::leak(Box::new(cfg));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn edit(&self, f: impl FnOnce(&mut Config)) {
+        let mut cfg = (**self).clone();
+        f(&mut cfg);
+        self.set(cfg);
+    }
+}
+
+impl std::ops::Deref for Live {
+    type Target = Config;
+    fn deref(&self) -> &Config {
+        *self.current.read().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Carpetas desde las que se pueden enviar archivos. Sin `allowedRoots` son las personales
+/// habituales y `media/`; con `"*"`, cualquiera (`None`).
+pub fn file_roots(cfg: &Config) -> Option<Vec<PathBuf>> {
+    if cfg.allowed_roots.iter().any(|r| r.trim() == "*") {
+        return None;
+    }
+    if !cfg.allowed_roots.is_empty() {
+        return Some(cfg.allowed_roots.iter().map(PathBuf::from).collect());
+    }
+    let mut out = vec![root_dir().join("media")];
+    for var in ["USERPROFILE", "HOME", "OneDrive"] {
+        let Ok(home) = std::env::var(var) else {
+            continue;
+        };
+        for dir in [
+            "Documents",
+            "Documentos",
+            "Desktop",
+            "Escritorio",
+            "Downloads",
+            "Descargas",
+            "Pictures",
+            "Imágenes",
+            "Videos",
+            "Vídeos",
+            "Music",
+            "Música",
+        ] {
+            let p = PathBuf::from(&home).join(dir);
+            if p.is_dir() && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Lee `wa-config.json` sobre los defaults, coercionando y acotando cada campo.
@@ -217,17 +329,22 @@ pub fn load() -> Config {
     if let Some(v) = raw.get("wawebMaxFileBytes").and_then(Value::as_u64) {
         cfg.waweb_max_file_bytes = v.max(1024);
     }
+    if let Some(v) = raw.pointer("/exports/encrypt").and_then(Value::as_bool) {
+        cfg.exports_encrypt = v;
+    }
+    if let Some(v) = raw.pointer("/exports/keepDays").and_then(Value::as_u64) {
+        cfg.exports_keep_days = v;
+    }
+    if let Some(v) = raw.get("transcribe").and_then(Value::as_array) {
+        cfg.transcribe = v
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect();
+    }
+    cfg.read_only = raw.get("readOnly").and_then(Value::as_bool) == Some(true)
+        || flag("WA_READ_ONLY", "--read-only");
     // Bloqueo de envíos reales por bandera de línea de comandos o variable de entorno.
-    let env_no_send = std::env::var("WA_NO_SEND")
-        .map(|v| {
-            matches!(
-                v.trim().to_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false);
-    let arg_no_send = std::env::args().any(|a| a == "--no-send");
-    cfg.no_send = env_no_send || arg_no_send;
+    cfg.no_send = flag("WA_NO_SEND", "--no-send");
     debug_assert!(cfg.daily_limit_per_contact >= 1);
     debug_assert!(cfg.cooldown_hours_per_contact >= 0.0);
     debug_assert!((0..=23).contains(&cfg.quiet_hours.start));
@@ -273,5 +390,20 @@ mod tests {
             assert!(problem.starts_with("wa-config.json ilegible"), "{problem}");
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn configuracion_viva_y_carpetas() {
+        let live = Live::new(Config::default(), false);
+        let before: &Config = &live;
+        live.edit(|c| c.read_only = true);
+        assert!(live.read_only && !before.read_only);
+
+        // Sin configurar hay límite; "*" lo quita; una lista propia lo sustituye.
+        assert!(file_roots(&live).unwrap()[0].ends_with("media"));
+        live.edit(|c| c.allowed_roots = vec!["/datos".into()]);
+        assert_eq!(file_roots(&live).unwrap(), vec![PathBuf::from("/datos")]);
+        live.edit(|c| c.allowed_roots = vec!["*".into()]);
+        assert_eq!(file_roots(&live), None);
     }
 }

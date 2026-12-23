@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: [master, main, 'prueba/**']
   pull_request:
 
 permissions:
@@ -34,7 +34,7 @@ jobs:
           $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\wa.ps1", [ref]$tokens, [ref]$errors)
           if ($errors -and $errors.Count) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
           Write-Host "wa.ps1: sintaxis OK"
-      - name: Destinatarios exactos en wa.ps1
+      - name: Funciones de wa.ps1
         if: matrix.node-version == 20
         shell: powershell
         run: .\tests\wa-recipients.ps1
@@ -73,6 +73,19 @@ jobs:
           $tools = ($out[1] | ConvertFrom-Json).result.tools
           if ($tools.Count -lt 14) { throw "pocas herramientas: $($tools.Count)" }
           Write-Host "MCP Rust OK: $($tools.Count) herramientas"
+
+  # wa.ps1 y el motor Rust de verdad contra una ventana que imita a WhatsApp.
+  simulador:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compilar
+        run: cargo build --locked --manifest-path rust/Cargo.toml
+      - name: Buscar, abrir, leer, enviar, responder y borrar
+        shell: powershell
+        run: .\tests\simulador\probar.ps1
 
   # Auditoría de vulnerabilidades conocidas (RustSec) sobre rust/Cargo.lock.
   # Falla (exit != 0) si hay advisories de vulnerabilidad sin resolver.

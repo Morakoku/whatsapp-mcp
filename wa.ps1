@@ -2,7 +2,7 @@
   wa.ps1 - Asistente propio para controlar WhatsApp (app de escritorio / WebView2) en Windows por UI Automation.
   Uso:
     wa.ps1 openapp  [-WindowName "Otra cuenta"]
-    wa.ps1 chats    [-Limit 40] [-Offset 0] [-Archived]
+    wa.ps1 chats    [-Limit 40] [-Offset 0] [-Archived] [-Raw]
     wa.ps1 search   -To "texto"
     wa.ps1 status
     wa.ps1 open     -To "@contacto"
@@ -15,7 +15,7 @@
     wa.ps1 groupinfo -To "@grupo"
     wa.ps1 contactinfo [-To "@contacto"]
     wa.ps1 reply    -To "@contacto" -Text "respuesta" [-Slow] [-DryRun]
-    wa.ps1 delete   -To "@contacto" -ConfirmDelete
+    wa.ps1 delete   -To "@contacto" -Text "texto del último mensaje" -ConfirmDelete
     wa.ps1 downloadmedia -To "@contacto"
     wa.ps1 archive  [-To "@contacto"] [-Unarchive]
     wa.ps1 pin      [-To "@contacto"]
@@ -54,6 +54,7 @@ param(
   [string]$WindowName,
   [switch]$DryRun,
   [switch]$Archived,
+  [switch]$Raw,
   [switch]$ConfirmDelete,
   [switch]$ConfirmBlock,
   [switch]$Unarchive,
@@ -78,6 +79,8 @@ public class WaMouse {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, IntPtr e);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
   public const uint LEFTDOWN = 0x02, LEFTUP = 0x04, RIGHTDOWN = 0x08, RIGHTUP = 0x10;
   public static void Click(int x, int y) {
@@ -146,6 +149,22 @@ function Send-Keys([string]$Keys) {
   [System.Windows.Forms.SendKeys]::SendWait($Keys)
 }
 
+# Preferencia de una ventana titulada «WhatsApp» según su programa (menor es mejor); -1 si
+# no es WhatsApp: un navegador o un documento también pueden llevarlo en el título.
+# Misma regla que wa_window_rank en uia_app.rs.
+function Get-WaWindowRank([string]$Process, [string]$Title) {
+  $bare = $Title.Trim() -replace '^\(\d+\) ', ''
+  $exact = @('WhatsApp', 'WhatsApp Web', 'WhatsApp Business') -ccontains $bare
+  if ($Process -eq 'msedgewebview2') { return 0 }
+  if ($Process -eq 'WhatsApp.Root') { return 1 }
+  if ($Process -eq 'WhatsApp') { return 2 }
+  if (-not $exact) { return -1 }
+  if ($Process -eq 'ApplicationFrameHost') { return 3 }
+  if (@('msedge', 'chrome', 'brave', 'firefox', 'opera', 'vivaldi') -contains $Process) { return 4 }
+  if (-not $Process) { return 5 }
+  return -1
+}
+
 function Get-WaCandidates {
   $wins = $AE::RootElement.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)
   $candidates = @()
@@ -157,7 +176,9 @@ function Get-WaCandidates {
       $p = Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue
       $proc = ''
       if ($p) { $proc = $p.ProcessName }
-      $candidates += [pscustomobject]@{ Win = $w; Proc = $proc }
+      $rank = Get-WaWindowRank $proc $n
+      if ($rank -lt 0) { continue }
+      $candidates += [pscustomobject]@{ Win = $w; Proc = $proc; Rank = $rank }
     } catch { }
   }
   return $candidates
@@ -168,10 +189,7 @@ function Select-WaWindow($candidates) {
   if (-not $candidates) { return $null }
   $list = @($candidates)
   if ($list.Count -eq 0) { return $null }
-  foreach ($c in $list) { if ($c.Proc -eq 'msedgewebview2') { return $c.Win } }
-  foreach ($c in $list) { if ($c.Proc -eq 'WhatsApp.Root') { return $c.Win } }
-  foreach ($c in $list) { if ($c.Proc -eq 'msedge') { return $c.Win } }
-  return $list[0].Win
+  return @($list | Sort-Object Rank)[0].Win
 }
 
 function Find-WaWindowOnce {
@@ -257,6 +275,38 @@ function Activate-Wa($w) {
     } catch { }
   }
   Start-Sleep -Milliseconds 700
+}
+
+# Escala de la pantalla de la ventana (1.0 = 100 %).
+function Get-WaScale($win) {
+  $dpi = 0
+  try { $dpi = [WaMouse]::GetDpiForWindow([IntPtr]$win.Current.NativeWindowHandle) } catch { }
+  try { if ($dpi -eq 0) { $dpi = [WaMouse]::GetDpiForSystem() } } catch { }
+  return ([Math]::Max(96, [int]$dpi) / 96.0)
+}
+
+# Dónde empieza el chat: el borde derecho de las filas de la lista; sin filas, estimación
+# relativa a la ventana. Misma regla que chat_area_left en uia_app.rs.
+function Get-ChatAreaLeft([double]$Left, [double]$Width, [double]$Scale, $Rows) {
+  $best = $null
+  foreach ($r in $Rows) {
+    if ($r.Width -le 0 -or $r.X -ge ($Left + $Width / 2) -or ($r.X + $r.Width) -gt ($Left + $Width * 0.75)) { continue }
+    if ($null -eq $best -or $r.X -lt $best.X) { $best = $r }
+  }
+  if ($null -ne $best) { return ($best.X + $best.Width) }
+  return ($Left + [Math]::Min(350 * $Scale, $Width * 0.4))
+}
+
+function Get-ChatLeft($win) {
+  $rows = @()
+  foreach ($e in (Find-All-By $win $CT::DataItem)) { try { $rows += $e.Current.BoundingRectangle } catch { } }
+  $w = $win.Current.BoundingRectangle
+  return (Get-ChatAreaLeft $w.X $w.Width (Get-WaScale $win) $rows)
+}
+
+# Borde inferior aproximado de la cabecera del chat.
+function Get-HeaderBottom($win) {
+  return ($win.Current.BoundingRectangle.Y + 150 * (Get-WaScale $win))
 }
 
 function Find-By($parent, $name, $controlType) {
@@ -352,7 +402,7 @@ function Test-ChatRow([string]$Row, [string]$Target) {
   $stamp = '^(\d{1,2}:\d{2}.*|\d{1,2}/\d{1,2}/\d{2,4}|today|yesterday|hoy|ayer|lunes|martes|miércoles|miercoles|jueves|viernes|sábado|sabado|domingo|monday|tuesday|wednesday|thursday|friday|saturday|sunday)[,.]?$'
   $n = ($Row -replace '\s+', ' ').Trim()
   $n = $n -replace '^(Ver estado|View status) ', ''
-  $n = $n -replace '^\d+ (mensajes? no leídos?|mensajes? sin leer|unread messages?) ', ''
+  $n = $n -replace '^\d+ (mensajes? no leídos?|mensajes? sin leer|mensajes? nuevos?|(unread|new) messages?) ', ''
   $words = @($n -split ' ')
   for ($k = 1; $k -le $words.Count; $k++) {
     if ($k -lt $words.Count -and $words[$k] -notmatch $stamp) { continue }
@@ -372,6 +422,14 @@ function Test-OpenChat($win, $contact) {
   return ((Test-ChatHeader $win $contact).State -eq 'ok')
 }
 
+# Teclea un texto con saltos de línea como Mayús+Intro: un Intro suelto enviaría el mensaje
+# a medias. Un tabulador movería el foco, así que va como espacio.
+function ConvertTo-SendKeys([string]$Value) {
+  $lines = @(($Value -replace "`r`n", "`n" -replace "`r", "`n" -replace '[\t\x08]', ' ') -split "`n")
+  $safe = $lines | ForEach-Object { [regex]::Replace($_, '[+^%~()\[\]{}]', { param($m) '{' + $m.Value + '}' }) }
+  return (@($safe) -join '+{ENTER}')
+}
+
 function Set-ElementText($el, $value) {
   $vp = $null
   if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
@@ -389,9 +447,7 @@ function Set-ElementText($el, $value) {
   Start-Sleep -Milliseconds 200
   [System.Windows.Forms.SendKeys]::SendWait('^a')
   [System.Windows.Forms.SendKeys]::SendWait('{DEL}')
-  $clean = $value -replace '[\r\n\t\b]', ' '
-  $escaped = [regex]::Replace($clean, '[+^%~()\[\]{}]', { param($m) '{' + $m.Value + '}' })
-  [System.Windows.Forms.SendKeys]::SendWait($escaped)
+  [System.Windows.Forms.SendKeys]::SendWait((ConvertTo-SendKeys $value))
   return 'keys'
 }
 
@@ -458,7 +514,8 @@ function Wait-Until([scriptblock]$Condition, [int]$TimeoutMs = 15000, [int]$Inte
   return $null
 }
 
-function Get-ChatRows($win) {
+# Con -Raw, el nombre tal cual lo da WhatsApp: el resumen de no leídos necesita el contador.
+function Get-ChatRows($win, [switch]$Raw) {
   $rows = Find-All-By $win $CT::DataItem
   $seen = @{}
   $out = @()
@@ -466,8 +523,9 @@ function Get-ChatRows($win) {
     try {
       $n = $row.Current.Name
       if (-not $n) { continue }
+      if ($Raw) { $out += ($n -replace '\s+', ' ').Trim(); continue }
       $n = $n -replace '^(Ver estado|View status)\s+', ''
-      $n = $n -replace '^\d+\s+(mensajes? no leídos?|mensajes? sin leer|unread messages?)\s+', ''
+      $n = $n -replace '^\d+\s+(mensajes? no leídos?|mensajes? sin leer|mensajes? nuevos?|(unread|new) messages?)\s+', ''
       $n = $n -replace '\s+\d{1,2}:\d{2}\s*([ap]\.?\s?m\.?)?$', ''
       $n = ($n -replace '\s+', ' ').Trim()
       if (-not $n -or $n -match '^(Pinned chat|Se fijó el chat\.)$') { continue }
@@ -480,19 +538,20 @@ function Get-ChatRows($win) {
 }
 
 function Get-MessageEdit($win) {
-  return Find-Prefix $win @('Type a message', 'Escribir un mensaje') $CT::Edit
+  return Find-Prefix $win @('Type a message', 'Escribir un mensaje', 'Escribe un mensaje') $CT::Edit
 }
 
 # ------------------- Header del chat -------------------
 
 function Get-HeaderNames($win) {
   $names = New-Object System.Collections.Generic.List[string]
+  $left = Get-ChatLeft $win; $bottom = Get-HeaderBottom $win
   $all = $win.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
   foreach ($e in $all) {
     try {
       $r = $e.Current.BoundingRectangle
       if ($r.Width -le 0) { continue }
-      if ($r.Y -gt 120 -or $r.X -lt 400) { continue }
+      if ($r.Y -gt $bottom -or $r.X -lt $left) { continue }
       $n = $e.Current.Name
       if (-not $n) { continue }
       $n = ($n -replace '\s+', ' ').Trim()
@@ -521,11 +580,12 @@ function Test-ChatHeader($win, $contact) {
 }
 
 function Find-HeaderButton($win, $names) {
+  $left = Get-ChatLeft $win; $bottom = Get-HeaderBottom $win
   $buttons = Find-All-By $win $CT::Button
   foreach ($b in $buttons) {
     try {
       $r = $b.Current.BoundingRectangle
-      if ($r.Width -le 0 -or $r.Y -gt 120 -or $r.X -lt 400) { continue }
+      if ($r.Width -le 0 -or $r.Y -gt $bottom -or $r.X -lt $left) { continue }
       $n = $b.Current.Name
       if (-not $n) { continue }
       foreach ($want in $names) {
@@ -540,11 +600,12 @@ function Find-HeaderButton($win, $names) {
 function Get-HeaderMainElement($win) {
   $best = $null
   $bestW = 0
+  $left = Get-ChatLeft $win; $bottom = Get-HeaderBottom $win
   $all = $win.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
   foreach ($e in $all) {
     try {
       $r = $e.Current.BoundingRectangle
-      if ($r.Width -le 0 -or $r.Y -gt 120 -or $r.X -lt 400) { continue }
+      if ($r.Width -le 0 -or $r.Y -gt $bottom -or $r.X -lt $left) { continue }
       $n = $e.Current.Name
       if (-not $n) { continue }
       if ($script:GenericHeaderNames -contains $n) { continue }
@@ -610,6 +671,7 @@ function Invoke-WithRecovery([string]$What, [scriptblock]$Action, [int]$Retries 
 # ------------------- Mensajes -------------------
 
 function Get-MessageGroups($win) {
+  $left = Get-ChatLeft $win
   $groups = Find-All-By $win $CT::Group
   $out = @()
   foreach ($g in $groups) {
@@ -617,7 +679,7 @@ function Get-MessageGroups($win) {
       $n = $g.Current.Name
       $r = $g.Current.BoundingRectangle
       if (-not $n -or $r.Width -le 0) { continue }
-      if ($r.X -lt 400) { continue }
+      if ($r.X -lt $left) { continue }
       $n = ($n -replace '\s+', ' ').Trim()
       $isStatus = $n -match $script:StatusRx
       if (-not $isStatus) {
@@ -796,6 +858,7 @@ function Ensure-ChatOpen($win, $contact) {
 function Scroll-ChatUp($win, [int]$Pages) {
   if ($Pages -le 0) { return }
   # 1) ScrollPattern sobre el mayor elemento desplazable del área de chat
+  $left = Get-ChatLeft $win
   $bestSp = $null
   $bestArea = 0
   $all = $win.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
@@ -805,7 +868,7 @@ function Scroll-ChatUp($win, [int]$Pages) {
       if (-not $e.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$sp)) { continue }
       if (-not $sp.Current.VerticallyScrollable) { continue }
       $r = $e.Current.BoundingRectangle
-      if ($r.Width -le 0 -or $r.X -lt 350) { continue }
+      if ($r.Width -le 0 -or $r.X -lt $left) { continue }
       $area = $r.Width * $r.Height
       if ($area -gt $bestArea) { $bestSp = $sp; $bestArea = $area }
     } catch { }
@@ -833,13 +896,14 @@ function Search-InChat($win, [string]$Query, [int]$MaxResults = 40) {
   if (-not $Query) { throw 'Falta -Text (texto a buscar dentro del chat).' }
   $btn = Find-HeaderButton $win @('Search', 'Buscar')
   if (-not $btn) { throw 'No se encontró la lupa (Search) del header del chat.' }
+  $left = Get-ChatLeft $win; $bottom = Get-HeaderBottom $win
   Click-Element $btn | Out-Null
   $box = Wait-Until -TimeoutMs 5000 {
     $edits = Find-All-By $win $CT::Edit
     foreach ($e in $edits) {
       try {
         $r = $e.Current.BoundingRectangle
-        if ($r.Width -le 0 -or $r.Y -gt 150 -or $r.X -lt 350) { continue }
+        if ($r.Width -le 0 -or $r.Y -gt $bottom -or $r.X -lt $left) { continue }
         return $e
       } catch { }
     }
@@ -858,7 +922,7 @@ function Search-InChat($win, [string]$Query, [int]$MaxResults = 40) {
         try {
           $r = $e.Current.BoundingRectangle
           $n = $e.Current.Name
-          if (-not $n -or $r.Width -le 0 -or $r.X -lt 350 -or $r.Y -lt 120) { continue }
+          if (-not $n -or $r.Width -le 0 -or $r.X -lt $left -or $r.Y -lt $bottom) { continue }
           $n = ($n -replace '\s+', ' ').Trim()
           if ($n.Length -gt 300) { continue }
           $list += [pscustomobject]@{ Name = $n; Y = [int]$r.Y }
@@ -874,7 +938,7 @@ function Search-InChat($win, [string]$Query, [int]$MaxResults = 40) {
   try {
     $edits = Find-All-By $win $CT::Edit
     foreach ($e in $edits) {
-      try { if ($e.Current.BoundingRectangle.Y -le 150) { $still = $e; break } } catch { }
+      try { if ($e.Current.BoundingRectangle.Y -le $bottom) { $still = $e; break } } catch { }
     }
   } catch { }
   if ($still) { try { Send-Keys '{ESC}' } catch { } }
@@ -974,13 +1038,14 @@ function Invoke-ChatMenuToggle($win, [string]$what, $onLabels, $offLabels, [bool
 }
 
 function Find-PanelCloseButton($win) {
+  $left = Get-ChatLeft $win
   try {
     $btns = Find-All-By $win $CT::Button
     foreach ($b in $btns) {
       try {
         $bn = $b.Current.Name
         $br = $b.Current.BoundingRectangle
-        if ($br.Width -le 0 -or $br.X -lt 350) { continue }
+        if ($br.Width -le 0 -or $br.X -lt $left) { continue }
         if ($bn -eq 'Close' -or $bn -eq 'Cerrar') { return $b }
       } catch { }
     }
@@ -990,6 +1055,7 @@ function Find-PanelCloseButton($win) {
 
 # Contenedor del panel lateral de info: el primer ancestro del botón Close que parece un panel.
 function Get-InfoPanel($win) {
+  $left = Get-ChatLeft $win
   $close = Find-PanelCloseButton $win
   if (-not $close) { return $null }
   $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
@@ -999,7 +1065,7 @@ function Get-InfoPanel($win) {
       $parent = $walker.GetParent($el)
       if (-not $parent) { break }
       $r = $parent.Current.BoundingRectangle
-      if ($r.Width -ge 250 -and $r.Height -ge 300 -and $r.X -ge 250) { return $parent }
+      if ($r.Width -ge 250 -and $r.Height -ge 300 -and $r.X -ge $left) { return $parent }
       $el = $parent
     } catch { break }
   }
@@ -1041,12 +1107,13 @@ function Type-TextSlow($el, [string]$value) {
   Start-Sleep -Milliseconds 200
   [System.Windows.Forms.SendKeys]::SendWait('^a')
   [System.Windows.Forms.SendKeys]::SendWait('{DEL}')
-  $clean = $value -replace '[\r\n\t\b]', ' '
+  $clean = $value -replace "`r`n", "`n" -replace "`r", "`n" -replace '[\t\x08]', ' '
   $rand = New-Object System.Random
   $failed = $false
   foreach ($ch in $clean.ToCharArray()) {
     $s = [string]$ch
-    if ('+^%~()[]{}'.IndexOf($s) -ge 0) { $s = '{' + $s + '}' }
+    $s = ConvertTo-SendKeys $s
+    if ($ch -eq "`n") { $s = '+{ENTER}' }
     try {
       [System.Windows.Forms.SendKeys]::SendWait($s)
       Start-Sleep -Milliseconds ($rand.Next(55, 130))
@@ -1064,6 +1131,7 @@ function Type-TextSlow($el, [string]$value) {
 $script:WaWin = Ensure-WaWindow
 Activate-Wa $script:WaWin
 try { Close-WaModals $script:WaWin | Out-Null } catch { }
+$chatLeft = Get-ChatLeft $script:WaWin
 
 switch ($Command) {
   'openapp' {
@@ -1084,7 +1152,7 @@ switch ($Command) {
       if (-not $back) { $back = Find-By $script:WaWin 'Atrás' $CT::Button }
       if ($back) { Click-Element $back | Out-Null } else { Send-Keys '{ESC}' }
     } else {
-      $rows = @(Get-ChatRows $script:WaWin)
+      $rows = @(Get-ChatRows $script:WaWin -Raw:$Raw)
       $rows | Select-Object -Skip $Offset -First $Limit | ForEach-Object { Write-Output $_ }
     }
   }
@@ -1157,6 +1225,7 @@ switch ($Command) {
   'dump' {
     Invoke-WithRecovery 'dump del chat' {
       Open-Chat $script:WaWin $To
+      $left = Get-ChatLeft $script:WaWin
       $all = $script:WaWin.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
       $rows = @()
       foreach ($e in $all) {
@@ -1165,8 +1234,8 @@ switch ($Command) {
           $n = $cur.Name
           $r = $cur.BoundingRectangle
           if (-not $n -or $r.Width -le 0) { continue }
-          if ($r.X -lt 300) { continue }
-          if ($r.Y -lt 100) { continue }
+          if ($r.X -lt $left) { continue }
+          if ($r.Y -lt ($script:WaWin.Current.BoundingRectangle.Y + 100)) { continue }
           $rows += [pscustomobject]@{ Y = [int]$r.Y; X = [int]$r.X; T = $cur.ControlType.ProgrammaticName.Replace('ControlType.', ''); N = $n }
         } catch { }
       }
@@ -1343,7 +1412,7 @@ switch ($Command) {
             try {
               $r = $e.Current.BoundingRectangle
               $n = $e.Current.Name
-              if (-not $n -or $r.Width -le 0 -or $r.X -lt 350) { continue }
+              if (-not $n -or $r.Width -le 0 -or $r.X -lt $chatLeft) { continue }
               $n = ($n -replace '\s+', ' ').Trim()
               $list += [pscustomobject]@{ Name = $n; Y = [int]$r.Y; El = $e }
             } catch { }
@@ -1394,7 +1463,7 @@ switch ($Command) {
           try {
             $bn = $b.Current.Name
             $br = $b.Current.BoundingRectangle
-            if ($br.Width -le 0 -or $br.X -lt 350) { continue }
+            if ($br.Width -le 0 -or $br.X -lt $chatLeft) { continue }
             if ($bn -eq 'Close' -or $bn -eq 'Cerrar') { $closeBtn = $b; break }
           } catch { }
         }
@@ -1438,9 +1507,14 @@ switch ($Command) {
   }
   'delete' {
     if (-not $ConfirmDelete) { throw 'Borrar un mensaje requiere -ConfirmDelete (confirmación explícita).' }
+    if (-not $Text) { throw 'Falta -Text: parte del texto del último mensaje, para no borrar otro por error.' }
     Invoke-WithRecovery 'preparar borrado' {
       $w = $script:WaWin
       Open-Chat $w $To
+      $last = Get-LastMessageGroup $w
+      if (-not $last -or -not (Normalize-Name $last.Name).Contains((Normalize-Name $Text))) {
+        throw "El último mensaje no contiene '$Text': no se borra nada."
+      }
       Open-LastMessageMenu $w | Out-Null
       Click-MenuItem $w @('Delete', 'Eliminar')
     }
@@ -1644,7 +1718,7 @@ switch ($Command) {
           try {
             $n = $e.Current.Name
             $r = $e.Current.BoundingRectangle
-            if (-not $n -or $r.Width -le 0 -or $r.X -lt 350) { continue }
+            if (-not $n -or $r.Width -le 0 -or $r.X -lt $chatLeft) { continue }
             $on = $false
             $tp = $null
             if ($e.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp)) {

@@ -1,11 +1,13 @@
 {
   "allowlist": [],
   "allowedRoots": [],
-  "cooldownHoursPerContact": 6,
+  "cooldownHoursPerContact": 0,
   "dailyLimitPerContact": 30,
   "minSendIntervalMs": 2000,
   "quietHours": { "enabled": false, "start": 20, "end": 7 },
   "timeouts": { "appMs": 180000, "browseMs": 180000 },
   "audit": { "maxBytes": 5242880, "keepFiles": 3 },
+  "exports": { "encrypt": false, "keepDays": 0 },
+  "readOnly": false,
   "privacyMode": false
 }
