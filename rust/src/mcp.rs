@@ -456,7 +456,9 @@ pub fn serve() {
             emit(error_value(None, -32600, "Petición demasiado grande"));
             continue;
         }
-        let msg: Value = match serde_json::from_str(&line) {
+        // PowerShell 5.1 puede anteponer un BOM a lo primero que escribe.
+        let line = line.trim_start_matches('\u{feff}');
+        let msg: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => {
                 emit(error_value(None, -32700, "JSON inválido"));

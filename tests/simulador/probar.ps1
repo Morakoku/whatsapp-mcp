@@ -69,7 +69,16 @@ try {
     $bytes = [Text.Encoding]::UTF8.GetBytes($json + "`n")
     $server.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
     $server.StandardInput.BaseStream.Flush()
-    do { $line = $server.StandardOutput.ReadLine(); if ($null -eq $line) { throw 'el servidor se cerró' }; $r = $line | ConvertFrom-Json } until ($r.id -eq $script:id)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+      $next = $server.StandardOutput.ReadLineAsync()
+      if (-not $next.Wait(90000)) { throw "$Name no respondió en 90 s" }
+      $line = $next.Result
+      if ($null -eq $line) { throw "$Name`: el servidor se cerró" }
+      $r = $line | ConvertFrom-Json
+      if ($r.error) { throw "$Name`: $line" }
+    } until ($r.id -eq $script:id)
+    Write-Host ("      {0}: {1:n1} s" -f $Name, $clock.Elapsed.TotalSeconds)
     return [pscustomobject]@{ Error = [bool]$r.result.isError; Text = $r.result.content[0].text; Data = $r.result.structuredContent }
   }
   $r = Invoke-Tool 'wa_unread_summary' @{}

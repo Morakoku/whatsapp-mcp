@@ -27,6 +27,11 @@ test('initialize responde con serverInfo y capacidades', () => {
   assert.ok(typeof res.result.instructions === 'string' && res.result.instructions.length > 20);
 });
 
+test('acepta un BOM delante de la primera petición', () => {
+  const r = spawnSync(process.execPath, [SERVER], { input: '\uFEFF' + JSON.stringify(init()) + '\n', encoding: 'utf8', timeout: 60000 });
+  assert.equal(JSON.parse(r.stdout).result.serverInfo.name, 'whatsapp-mcp');
+});
+
 test('initialize negocia a una versión soportada si la pedida no existe', () => {
   const [res] = rpc([init(1, '1.0.0')]);
   assert.equal(res.result.protocolVersion, '2025-06-18');

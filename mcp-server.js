@@ -1323,7 +1323,7 @@ const SUPPORTED_PROTOCOLS = ['2024-11-05', '2025-03-26', '2025-06-18'];
 rl.on('line', async (line) => {
   if (!line.trim()) return;
   let msg;
-  try { msg = JSON.parse(line); } catch {
+  try { msg = JSON.parse(line.replace(/^\uFEFF/, '')); } catch {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'JSON inválido' } }) + '\n');
     return;
   }

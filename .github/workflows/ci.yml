@@ -77,7 +77,7 @@ jobs:
   # wa.ps1 y el motor Rust de verdad contra una ventana que imita a WhatsApp.
   simulador:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
