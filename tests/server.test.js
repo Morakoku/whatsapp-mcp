@@ -183,7 +183,8 @@ test('las herramientas waweb generan scripts de navegador válidos (browse simul
   fs.writeFileSync(path.join(dir, 'tabs'), FAKE_TABS);
   fs.writeFileSync(path.join(dir, 'status'), FAKE_STATUS);
   fs.writeFileSync(path.join(dir, 'execute'), FAKE_EXECUTE);
-  const file = path.join(dir, 'documento de prueba.pdf');
+  fs.mkdirSync(path.join(dir, 'Documents'));
+  const file = path.join(dir, 'Documents', 'documento de prueba.pdf');
   // ~20 KB: el base64 supera el umbral y fuerza el paso del script por stdin (--file -).
   fs.writeFileSync(file, Buffer.alloc(20000, 120));
 
@@ -207,7 +208,7 @@ test('las herramientas waweb generan scripts de navegador válidos (browse simul
     ];
     const out = rpc(
       [init(), ...calls.map(([name, args], i) => ({ jsonrpc: '2.0', id: i + 2, method: 'tools/call', params: { name, arguments: args } }))],
-      { BROWSE_BIN: process.execPath },
+      { BROWSE_BIN: process.execPath, HOME: dir, USERPROFILE: dir },
       { cwd: dir }
     );
     const byId = new Map(out.map(o => [o.id, o]));

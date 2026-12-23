@@ -131,14 +131,15 @@ test('quien pidió no recibir mensajes no recibe ninguno', () => {
   const text = (r) => r.content[0].text;
   const to = '3001112233';
   try {
-    fs.writeFileSync(path.join(dir, 'doc.txt'), 'x');
+    fs.mkdirSync(path.join(dir, 'media'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'media', 'doc.txt'), 'x');
     const [add, dup, list] = call(dir, [['wa_optout_add', { contact: '+57 300 111 2233' }], ['wa_optout_add', { contact: to }], ['wa_optout_list', {}]]);
     assert.equal(JSON.parse(text(add)).added, true);
     assert.equal(JSON.parse(text(dup)).added, false);
     assert.deepEqual(JSON.parse(text(list)).contacts, ['+573001112233']);
 
     // Todas las herramientas de envío.
-    const doc = path.join(dir, 'doc.txt');
+    const doc = path.join(dir, 'media', 'doc.txt');
     const sends = [['wa_send_text', { text: 'hola' }], ['wa_send_file', { path: doc }], ['waweb_send_text', { text: 'hola' }], ['waweb_send_file', { path: doc }], ['waweb_reply', { text: 'hola' }]];
     for (const r of call(dir, sends.map(([n, a]) => [n, { to, confirm: true, ...a }]))) {
       assert.equal(r.isError, true);
@@ -159,5 +160,42 @@ test('quien pidió no recibir mensajes no recibe ninguno', () => {
       for (const r of res) { assert.equal(r.isError, true, bad); assert.match(text(r), /wa-optout\.json ilegible/, bad); }
       assert.equal(fs.readFileSync(file, 'utf8'), bad);
     }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('la ficha une nombre y número, y quitar de la lista exige confirmar', () => {
+  const dir = serverCopy();
+  const text = (r) => r.content[0].text;
+  try {
+    fs.mkdirSync(path.join(dir, 'audit'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'audit', 'wa-clients.json'), JSON.stringify([{ name: 'Ana Ruiz', number: '3001112233' }]));
+    const send = ['waweb_send_text', { to: 'Ana Ruiz', text: 'hola', confirm: true }];
+    call(dir, [['wa_optout_add', { contact: '3001112233' }]]);
+    const [blocked] = call(dir, [send]);
+    const [noConfirm] = call(dir, [['wa_optout_remove', { contact: '3001112233' }]]);
+    const [removed] = call(dir, [['wa_optout_remove', { contact: '3001112233', confirm: true }]]);
+    const [list] = call(dir, [['wa_optout_list', {}]]);
+    assert.match(text(blocked), /pidió no recibir mensajes/);
+    assert.equal(noConfirm.isError, true);
+    assert.equal(removed.isError, false, text(removed));
+    assert.deepEqual(JSON.parse(text(list)).contacts, []);
+    fs.writeFileSync(path.join(dir, 'audit', 'wa-clients.json'), '{');
+    assert.match(text(call(dir, [send])[0]), /wa-clients\.json ilegible/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('solo se envían archivos de carpetas permitidas y solo lectura no envía', () => {
+  const dir = serverCopy();
+  const text = (r) => r.content[0].text;
+  const config = (c) => fs.writeFileSync(path.join(dir, 'wa-config.json'), JSON.stringify(c));
+  const file = (allowlist) => { config(allowlist); return text(call(dir, [['waweb_send_file', { to: 'Ana', path: path.join(dir, 'fuera.txt'), confirm: true }]])[0]); };
+  try {
+    fs.writeFileSync(path.join(dir, 'fuera.txt'), 'x');
+    // La lista blanca corta el envío después de comprobar la carpeta.
+    assert.match(file({ allowlist: ['Beto'] }), /carpeta permitida/);
+    assert.match(file({ allowlist: ['Beto'], allowedRoots: ['*'] }), /lista blanca/);
+    assert.match(file({ allowlist: ['Beto'], allowedRoots: [dir] }), /lista blanca/);
+    config({ readOnly: true });
+    assert.match(text(call(dir, [['waweb_send_text', { to: 'Ana', text: 'hola', dryRun: true }]])[0]), /solo lectura/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

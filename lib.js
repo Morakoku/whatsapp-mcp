@@ -69,6 +69,51 @@ function addOptOut(file, contact) {
   return { added, contact: c, total: contacts.length, contacts };
 }
 
+// Quita un contacto de la lista de "no contactar". Devuelve cuántas entradas había.
+function removeOptOut(file, contact) {
+  const list = loadOptOut(file);
+  const kept = list.filter(x => !sameOptOut(x, contact));
+  if (kept.length < list.length) {
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(kept, null, 2));
+    fs.renameSync(tmp, file);
+  }
+  return list.length - kept.length;
+}
+
+// Formas conocidas de nombrar a un contacto: él mismo y el nombre y número de su ficha
+// (audit/wa-clients.json, que mantiene el motor Rust). Dañado es un error, como la lista.
+function contactAliases(file, to) {
+  let cards = [];
+  try { cards = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch (e) {
+    if (e.code !== 'ENOENT') throw new Error(`wa-clients.json ilegible: ${e.message}`);
+  }
+  if (!Array.isArray(cards)) throw new Error('wa-clients.json ilegible: debe ser una lista');
+  const out = [to];
+  for (const c of cards) {
+    const names = [c.name, c.number].filter(v => typeof v === 'string' && v);
+    if (names.some(n => sameOptOut(n, to))) out.push(...names);
+  }
+  return [...new Set(out)];
+}
+
+// Carpetas desde las que se pueden enviar archivos: las de allowedRoots; sin ellas, las
+// personales y media/; con "*", cualquiera (null). Igual que file_roots en config.rs.
+function fileRoots(allowed, mediaDir, env = process.env) {
+  if ((allowed || []).some(r => r.trim() === '*')) return null;
+  if (allowed && allowed.length) return allowed;
+  const names = ['Documents', 'Documentos', 'Desktop', 'Escritorio', 'Downloads', 'Descargas', 'Pictures', 'Imágenes', 'Videos', 'Vídeos', 'Music', 'Música'];
+  const homes = [env.USERPROFILE, env.HOME, env.OneDrive].filter(Boolean);
+  return [mediaDir, ...homes.flatMap(h => names.map(n => path.join(h, n)))];
+}
+
+// ¿El archivo está de verdad (resueltos los enlaces) dentro de alguna carpeta?
+function insideRoots(file, roots) {
+  const real = (p) => { try { return fs.realpathSync(p).toLowerCase(); } catch { return null; } };
+  const abs = real(file);
+  return !!abs && roots.map(real).some(r => r && (abs === r || abs.startsWith(r.endsWith(path.sep) ? r : r + path.sep)));
+}
+
 // Entero acotado con valor por defecto.
 function clampInt(value, { min = 1, max = 50, def = 12 } = {}) {
   const n = Number(value);
@@ -314,7 +359,11 @@ function maskDigits(text) {
 function privateAuditEntry(entry) {
   const out = { ...(entry || {}) };
   for (const k of ['to', 'from', 'contact', 'text', 'caption', 'output', 'path']) {
-    if (typeof out[k] === 'string') out[k] = maskDigits(out[k]);
+    if (typeof out[k] !== 'string' || !out[k]) continue;
+    const masked = maskDigits(out[k]);
+    // Un número se reconoce por sus últimos dígitos; nombres y textos no se guardan.
+    const isNumber = ['to', 'from', 'contact'].includes(k) && masked !== out[k];
+    out[k] = isNumber ? masked : `[oculto: ${[...out[k]].length} caracteres]`;
   }
   return out;
 }
@@ -350,7 +399,7 @@ function safeJson(text, fallback = null) {
 }
 
 module.exports = {
-  normalizeTo, sameRecipient, sameOptOut, loadOptOut, addOptOut, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate,
+  normalizeTo, sameRecipient, sameOptOut, loadOptOut, addOptOut, removeOptOut, contactAliases, fileRoots, insideRoots, clampInt, errorCodeFor, withCode, validFilePath, cleanChatLine, truncate,
   resolveMedia, allowlistMatch,
   escapeRegExp, labelPattern, mimeTypeFor, parseBrowseTabs, pickWaTab, parseMessageMeta,
   messageDirection, formatMessagesText, formatChatsText, formatSearchText, maskDigits,

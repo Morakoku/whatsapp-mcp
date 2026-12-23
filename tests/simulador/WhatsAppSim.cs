@@ -135,15 +135,15 @@ class Sim : Window {
         };
         PreviewKeyDown += delegate(object s, KeyEventArgs e) {
             if (e.Key != Key.Escape) return;
-            if (overlay.Visibility == Visibility.Visible) Hide(); else quoted = null;
+            if (overlay.Visibility == Visibility.Visible) CloseOverlay(); else quoted = null;
         };
         PreviewGotKeyboardFocus += delegate { Activate(); };
         Filter();
     }
 
-    void Hide() { overlay.Visibility = Visibility.Collapsed; overlay.Child = null; }
+    void CloseOverlay() { overlay.Visibility = Visibility.Collapsed; overlay.Child = null; }
 
-    void Show(AutomationControlType kind, string label, params Piece[] items) {
+    void OpenOverlay(AutomationControlType kind, string label, params Piece[] items) {
         var panel = new StackPanel();
         foreach (var i in items) panel.Children.Add(i);
         overlay.Child = new Piece(kind, label, null) { Content = panel };
@@ -190,13 +190,13 @@ class Sim : Window {
     }
 
     void Menu(Message m) {
-        Show(AutomationControlType.Menu, "Menu",
-            new Piece(AutomationControlType.MenuItem, "Reply", delegate { Hide(); quoted = m.Text; compose.Focus(); }),
+        OpenOverlay(AutomationControlType.Menu, "Menu",
+            new Piece(AutomationControlType.MenuItem, "Reply", delegate { CloseOverlay(); quoted = m.Text; compose.Focus(); }),
             new Piece(AutomationControlType.MenuItem, "Delete", delegate {
-                Hide();
-                Show(AutomationControlType.Pane, "Delete message?",
-                    new Piece(AutomationControlType.Button, "Delete for everyone", delegate { Hide(); Log("BORRADO|" + open.Name + "|" + m.Text); open.Messages.Remove(m); Paint(); }),
-                    new Piece(AutomationControlType.Button, "Cancel", delegate { Hide(); }));
+                CloseOverlay();
+                OpenOverlay(AutomationControlType.Pane, "Delete message?",
+                    new Piece(AutomationControlType.Button, "Delete for everyone", delegate { CloseOverlay(); Log("BORRADO|" + open.Name + "|" + m.Text); open.Messages.Remove(m); Paint(); }),
+                    new Piece(AutomationControlType.Button, "Cancel", delegate { CloseOverlay(); }));
             }));
     }
 

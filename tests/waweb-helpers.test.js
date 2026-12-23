@@ -122,8 +122,9 @@ test('privateAuditEntry: enmascara campos sensibles y respeta el resto', () => {
   const entry = { tool: 'wa_send_text', to: '+573001112222', text: 'llama al 3001112222', output: 'ok', isError: false, ts: '2026-12-16T10:00:00.000Z' };
   const masked = privateAuditEntry(entry);
   assert.equal(masked.to, '+********2222');
-  assert.equal(masked.text, 'llama al ******2222');
-  assert.equal(masked.output, 'ok');
+  assert.equal(masked.text, '[oculto: 19 caracteres]');
+  assert.equal(masked.output, '[oculto: 2 caracteres]');
+  assert.equal(privateAuditEntry({ to: 'Ana Ruiz' }).to, '[oculto: 8 caracteres]');
   assert.equal(masked.ts, entry.ts);
   assert.equal(masked.tool, 'wa_send_text');
   assert.equal(entry.to, '+573001112222'); // no muta el original
