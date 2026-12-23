@@ -47,6 +47,8 @@ try {
   Check 'busca' ($o -match 'Ana Ruiz' -and $o -notmatch 'Mariana') $o
   $o = Invoke-Wa read -To 'Ana Ruiz'
   Check 'lee con estado de entrega' ($o -match 'te paso el precio ahora 10:05 AM\s+\[recibo: Read\]') $o
+  $o = Invoke-Wa chats
+  Check 'lista completa aunque quede texto en el buscador' ($o -match 'Mariana' -and $o -match 'Tienda') $o
   $o = Invoke-Wa send -To 'Ana Ruiz' -Text 'solo ensayo' -DryRun
   Check 'el ensayo no envía' ((Get-Sent).Count -eq 0) (Get-Sent)
   $o = Invoke-Wa send -To 'Mari' -Text 'no debe salir'
@@ -83,7 +85,7 @@ try {
   }
   $r = Invoke-Tool 'wa_unread_summary' @{}
   Check 'resumen de no leídos' ($r.Text -match 'Tienda') $r.Text
-  $r = Invoke-Tool 'wa_search_chats' @{ query = 'Анна' }
+  $r = Invoke-Tool 'wa_search_chats' @{ to = 'Анна' }
   Check 'busca en otro alfabeto' ($r.Text -match 'Анна Иванова') $r.Text
   $r = Invoke-Tool 'wa_read_chat' @{ to = 'Ana Ruiz' }
   $m = @($r.Data.mensajes)

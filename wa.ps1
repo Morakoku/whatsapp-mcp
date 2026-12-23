@@ -841,6 +841,8 @@ function Open-Chat($win, $contact) {
       # Si la ventana desapareció, no seguir: que el wrapper de recuperación re-localice.
       $alive = @(Get-WaCandidates)
       if ($alive.Count -eq 0) { throw }
+      # La lista se vio y el nombre no está: repetir la misma búsqueda no lo cambia.
+      if ("$lastErr" -match 'nombre exacto' -and $chatNames.Count -and $attempt + 1 -ge $queries.Count) { break }
     }
   }
   throw $lastErr
@@ -1152,6 +1154,12 @@ switch ($Command) {
       if (-not $back) { $back = Find-By $script:WaWin 'Atrás' $CT::Button }
       if ($back) { Click-Element $back | Out-Null } else { Send-Keys '{ESC}' }
     } else {
+      # Con texto en el buscador (queda al abrir un chat) la lista está filtrada.
+      $search = Get-SearchEdit $script:WaWin
+      if ($search -and $search.Current.Name -notmatch '^(Search|Buscar)') {
+        Set-SearchText $search ''
+        Start-Sleep -Milliseconds 800
+      }
       $rows = @(Get-ChatRows $script:WaWin -Raw:$Raw)
       $rows | Select-Object -Skip $Offset -First $Limit | ForEach-Object { Write-Output $_ }
     }

@@ -815,9 +815,25 @@ impl WaApp {
             .collect()
     }
 
+    /// Vacía el buscador si quedó con texto (pasa al abrir un chat): con él puesto, la lista
+    /// solo enseña los chats que coinciden. Con texto, el buscador no tiene nombre.
+    fn clear_filter(&self, win: &UIElement) {
+        let filtered = |app: &Self| {
+            app.search_edit(win)
+                .ok()
+                .filter(|e| !is_search_label(&name_of(e)))
+        };
+        if let Some(search) = filtered(self) {
+            let _ = self.set_text_keys(&search, "");
+            wait_until(2000, 200, || filtered(self).is_none().then_some(()));
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+
     /// Chats visibles paginados (`limit`/`offset`), con nombre y hora.
     pub fn list_chats(&self, limit: usize, offset: usize) -> Result<String, String> {
         let win = self.window()?;
+        self.clear_filter(&win);
         let labels = chat_row_labels(&self.chat_row_names(&win));
         if labels.is_empty() {
             return Err("No se encontraron chats visibles en la lista.".to_string());
@@ -1440,6 +1456,7 @@ impl WaApp {
     /// Filas de chat tal como las nombra WhatsApp, con el contador de no leídos.
     pub fn raw_chats(&self) -> Result<String, String> {
         let win = self.window()?;
+        self.clear_filter(&win);
         let rows: Vec<String> = self
             .chat_row_names(&win)
             .iter()

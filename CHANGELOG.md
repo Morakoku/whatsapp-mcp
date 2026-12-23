@@ -34,6 +34,9 @@
 - Los saltos de línea podían partir un mensaje en varios.
 - Las reglas trataban el nombre y el número de una misma persona como dos contactos. Con su ficha, son uno.
 - La ventana se elige por el programa y no por el título, y las posiciones ya no dependen de píxeles fijos.
+- Con dos contactos del mismo nombre, el respaldo por PowerShell podía abrir el primero. Ahora no se abre ninguno.
+- Los listados y los no leídos salían incompletos si el buscador conservaba texto de una búsqueda anterior.
+- Un nombre que no existe se rechaza en segundos, sin repetir la búsqueda.
 - Se pueden buscar nombres con emojis o en otros alfabetos.
 - Las operaciones nativas tienen tiempo máximo y se pueden cancelar.
 - Una campaña ya no se detiene entera por un cliente excluido, ni bloquea otros envíos mientras espera.

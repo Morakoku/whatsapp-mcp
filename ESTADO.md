@@ -33,7 +33,7 @@ Después vuelve a abrir el agente. `wa-config.json` y `audit/` no se suben a git
 
 ## Falta
 
-- [ ] **Simulador de WhatsApp en verde** (`tests/simulador/`). `wa.ps1` pasa sus 7 comprobaciones; el motor Rust se quedaba colgado en la primera llamada y se está corrigiendo. Mira el job `simulador` en [Actions](https://github.com/Morakoku/whatsapp-mcp/actions)
+- [ ] **Simulador de WhatsApp en verde** (`tests/simulador/`). `wa.ps1` pasa sus comprobaciones. En el motor Rust ya se corrigieron el bloqueo inicial (BOM), la lista filtrada y la espera larga con nombres que no existen; falta confirmar el resto de la prueba. Mira el job `simulador` en [Actions](https://github.com/Morakoku/whatsapp-mcp/actions)
 - [ ] Corregir lo que el simulador encuentre
 - [ ] Probar con WhatsApp de verdad: **nada de lo nuevo se ha probado aún con la app real**
 - [ ] Pasar `prueba/simulador` a `master`, confirmar el CI y borrar la rama

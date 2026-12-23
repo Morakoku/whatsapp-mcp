@@ -793,9 +793,14 @@ pub(crate) fn app_send_file(
 }
 
 /// ¿Hay que quedarse con este error en vez de probar por PowerShell? Sí cuando el mensaje
-/// pudo salir, cuando se canceló o cuando ya se agotó el plazo.
+/// pudo salir, cuando se canceló, cuando ya se agotó el plazo o cuando la lista se vio bien
+/// y el nombre no está o hay varios iguales: PowerShell podría abrir el que no es.
 fn no_fallback(e: &str) -> bool {
-    maybe_sent(e) || op::stopped(e) || e.contains("antes de ejecutarse")
+    maybe_sent(e)
+        || op::stopped(e)
+        || e.contains("antes de ejecutarse")
+        || e.contains("con ese nombre exacto. Parecidos")
+        || e.contains("para no equivocarse de persona")
 }
 
 /// Marca como dudoso un envío cortado a medias: no se sabe si llegó a salir.
@@ -3015,6 +3020,17 @@ mod tests {
             "chats -Limit 100 -Offset 0 -Raw"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn un_destinatario_dudoso_no_se_prueba_por_powershell() {
+        for e in [
+            "No se encontró el chat 'Ana' con ese nombre exacto. Parecidos: Ana Ruiz. Usa el nombre completo.",
+            "Hay 2 chats llamados 'Ana': no se abre ninguno para no equivocarse de persona.",
+        ] {
+            assert!(no_fallback(e) && !maybe_sent(e), "{e}");
+        }
+        assert!(!no_fallback("No se encontró el buscador de chats."));
     }
 
     #[test]
