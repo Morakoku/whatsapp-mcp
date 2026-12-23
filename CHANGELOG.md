@@ -2,14 +2,43 @@
 
 ## [Sin publicar]
 
+## [0.2.0] - 2026-12-22
+
+> **Al actualizar, ten en cuenta:** solo se envían archivos desde tus carpetas personales (cámbialo en `allowedRoots`); borrar exige indicar el texto del mensaje; el agente ya no puede cambiar las reglas de envío; y el cooldown viene desactivado (0 horas). Si tu `wa-config.json` dice 6, seguirá siendo 6.
+
 ### Añadido
+- **Campañas** que se pausan, reanudan y cancelan (`wa_campaign_control`), con informe final (`wa_campaign_report`), fotos y comprobación de que el cliente escribió antes.
+- **Clientes**: fichas con número, etiquetas y nota (`wa_client_save`, `wa_client_list`), quién lleva días sin respuesta (`waweb_unanswered`) y aviso cuando alguien pide que no le escriban.
+- **Mensajes programados** (`wa_schedule_add`, `wa_schedule_list`, `wa_schedule_cancel`).
+- **Lectura**: mensajes por campos (autor, fecha, hora, texto, estado), solo lo nuevo (`sinceLast`), por fechas en el navegador, estado de entrega (`wa_message_status`) y notas de voz (`wa_transcribe`).
+- `match` para responder, reenviar o borrar un mensaje concreto. El ensayo de borrado dice qué mensaje es y de quién.
+- `wa_optout_remove`, con confirmación. `dryRun` avisa si el envío real se bloquearía.
+- `wa_diagnose` y `wa_ui_snapshot`, para saber qué falla cuando WhatsApp cambia.
+- Modo de solo lectura (`readOnly`, `WA_READ_ONLY=1`); cifrado y borrado automático de chats exportados.
+- Descarga lista para usar: `whatsapp-mcp-windows.zip`. El paquete de npm queda preparado.
+- Simulador de WhatsApp en las pruebas de Windows: `wa.ps1` y el `.exe` se prueban de verdad, sin tu cuenta.
 - Contratos explícitos estilo Rattle en el núcleo puro del motor Rust: cada función crítica (límites/cooldown/cupo diario en `campaign.rs`, allowlist/idempotencia/cursores en `dispatch.rs`, `clamp_int`/`mask_contact`/`truncate` en `util.rs`, percentiles, copy y estado fail-closed) documenta `Requires`/`Ensures` y los hace cumplir con `debug_assert!` bajo `cargo test`. Sin adoptar Rattle como motor: sigue siendo Rust.
 
 ### Cambiado
+- El motor Rust es el principal; el de Node solo recibe correcciones de seguridad.
+- Los mensajes leídos se entregan marcados como datos ajenos, para que el agente no obedezca lo que digan.
+- `wa_config_set` ya no puede cambiar límites ni listas, salvo con `WA_ALLOW_CONFIG=1`.
+- `wa-config.json` se relee al momento, sin reiniciar.
+- `privacyMode` oculta también nombres y textos.
+- `WA_NO_SEND` bloquea también los borrados.
 - **Nombre exacto para abrir un chat** (app, navegador y `wa.ps1`): "Ana" ya no abre "Mariana" ni "Ana Ruiz". Si no hay coincidencia, el error lista los parecidos. `wa_search_chats` sigue buscando por partes del nombre.
 - `wa_forward` exige ahora `dryRun:true` o `confirm:true`, como el resto de envíos, y admite `idempotencyKey`. Ya no usa PowerShell de respaldo (`wa.ps1 forward` queda retirado).
 
 ### Corregido
+- Un envío sin comprobar podía no contar para los límites o repetirse por la otra vía. Ahora se marca `[pudo enviarse]`, cuenta y no se reintenta.
+- Los saltos de línea podían partir un mensaje en varios.
+- Las reglas trataban el nombre y el número de una misma persona como dos contactos. Con su ficha, son uno.
+- La ventana se elige por el programa y no por el título, y las posiciones ya no dependen de píxeles fijos.
+- Se pueden buscar nombres con emojis o en otros alfabetos.
+- Las operaciones nativas tienen tiempo máximo y se pueden cancelar.
+- Una campaña ya no se detiene entera por un cliente excluido, ni bloquea otros envíos mientras espera.
+- `wa_unread_summary` perdía el contador de no leídos cuando usaba PowerShell.
+- Si falla el cifrado de la bitácora, ahora avisa.
 - Los mensajes podían llegar a otra persona: la fila se elegía también por el texto del último mensaje, y tras abrir el chat se aceptaba un nombre parecido o el del chat anterior. Ahora se compara solo el título y se espera a que la caja o la cabecera nombren al destinatario.
 - Dos operaciones simultáneas podían cambiar de chat a mitad de un envío. WhatsApp se usa ahora de una en una por canal; en el motor Rust, también entre varios agentes abiertos a la vez. Una petición cancelada mientras espera ya no se ejecuta.
 - Con `wa-config.json` dañado (o con tipos equivocados en sus reglas) se perdían la lista blanca y los límites sin avisar. Ahora se bloquean los envíos reales. Lo mismo con `wa-optout.json`.

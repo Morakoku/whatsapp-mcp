@@ -1,6 +1,6 @@
 # Motor Rust (port de whatsapp-mcp)
 
-Port a Rust de la lógica de `whatsapp-mcp`. El motor Rust es el vigente (conectado a OpenCode); la versión JS de la raíz queda como referencia congelada.
+Port a Rust de la lógica de `whatsapp-mcp`. Es el motor principal; la versión JS de la raíz solo recibe correcciones de seguridad.
 
 ## Estado
 
@@ -24,7 +24,7 @@ Port a Rust de la lógica de `whatsapp-mcp`. El motor Rust es el vigente (conect
 - **Paginación por cursor** (#39) en `wa_list_chats`: `cursor` (opaco, codifica el offset) y `nextCursor` en `structuredContent` cuando la página viene llena. `offset` sigue funcionando.
 - **`response_format`** (#40) en `wa_read_chat` y `waweb_read_chat`: `concise` (solo texto) o `detailed` (texto + metadatos). Por compatibilidad, `wa_read_chat` usa `concise` por defecto y `waweb_read_chat` usa `detailed`.
 - **`--no-send` / `WA_NO_SEND=1`** (#62): bloquea envíos reales aunque vengan con `confirm:true`; `dryRun` sigue permitido.
-- **`privacyMode`** (#63) en `wa-config.json`: enmascara los números de contacto en la auditoría (conserva los últimos 4 dígitos).
+- **`privacyMode`** (#63) en `wa-config.json`: la auditoría no guarda nombres ni textos, y de los números solo los últimos 4 dígitos.
 - **Debounce del estado** (#66): máximo un guardado cada 500 ms por directorio; el último estado pendiente se escribe al salir (`flush`).
 - **Timeouts adaptativos** (#74): si un subproceso tarda más del 80% del timeout, la salida incluye un aviso para ajustar `wa-config.json`.
 - **Ejecutor inyectable** (#80): `dispatch::Runner` permite probar el despacho con un fake (gate dryRun/confirm, idempotencia, allowlist, cooldown, límite diario, concurrencia).
@@ -51,7 +51,7 @@ Port a Rust de la lógica de `whatsapp-mcp`. El motor Rust es el vigente (conect
 
 ## UIA nativa
 
-`src/uia_app.rs` accede a UI Automation directamente (crate `uiautomation`) sin lanzar PowerShell: ventana, filas de chat, buscador, caja de mensaje, apertura de chat, lectura de mensajes, envío de texto (el `dryRun` escribe y borra sin enviar), marcar leído, info de grupo, búsqueda dentro del chat, responder citando, reenviar y borrar el último mensaje. `dispatch.rs` usa la vía nativa para `wa_open_chat`, `wa_read_chat`, `wa_send_text`, `wa_reply`, `wa_forward`, `wa_delete_message`, `wa_search_in_chat`, `wa_mark_read` y `wa_group_info`, y cae a `wa.ps1` si falla; `WA_FORCE_PS=1` fuerza PowerShell. `wa_delete_message` exige `confirmDelete:true` y su `dryRun` nunca cae a PowerShell (jamás borraría de verdad).
+`src/uia_app.rs` accede a UI Automation directamente (crate `uiautomation`) sin lanzar PowerShell: ventana, filas de chat, buscador, caja de mensaje, apertura de chat, lectura de mensajes, envío de texto (el `dryRun` escribe y borra sin enviar), marcar leído, info de grupo, búsqueda dentro del chat, responder citando, reenviar y borrar un mensaje concreto. `dispatch.rs` usa la vía nativa para `wa_open_chat`, `wa_read_chat`, `wa_send_text`, `wa_reply`, `wa_forward`, `wa_delete_message`, `wa_search_in_chat`, `wa_mark_read` y `wa_group_info`, y cae a `wa.ps1` si falla; `WA_FORCE_PS=1` fuerza PowerShell. `wa_delete_message` exige `match` y `confirmDelete:true`, y nunca cae a PowerShell. Tampoco se repite por otra vía un envío que pudo salir (`[pudo enviarse]`).
 
 Prueba rápida en vivo (solo lectura, no envía nada):
 
@@ -61,11 +61,9 @@ cargo run -- --uia-smoke
 
 ## Envío de campañas planificadas
 
-`wa_campaign_send` (#46) envía la cola ya planificada por `wa_campaign_plan` (`queue`): respeta `scheduledAt` (espera la pausa humana si no supera `maxWaitSeconds`, 300 s por defecto), aplica el cooldown por contacto y el cupo diario de `campaign-state.json` (`cooldownDays` 30, `maxPerDay` 20), procesa como máximo 10 mensajes por llamada (`maxBatch`) y se detiene ante un fallo devolviendo el progreso parcial. Exige `confirm:true` para enviar; `dryRun:true` escribe y borra sin enviar ni tocar el estado. Cada envío real actualiza `campaign-state.json` (y el estado de límites `wa-state.json`); solo envía texto (`photo` se ignora: usa `wa_send_file`).
+`wa_campaign_send`, `wa_campaign_control` y `wa_campaign_report` (`src/campaign_run.rs`) guardan cada campaña en `audit/campaigns/`. Uso y reglas: [docs/CAMPANAS.md](../docs/CAMPANAS.md).
 
-### Programación con cron (#50)
-
-No hay automatizaciones creadas. Para ejecutarla periódicamente se usaría el MCP `automation`: una automatización recurrente (p. ej. cada 10 minutos en horario laboral) cuyo prompt llame a `wa_campaign_send` con la cola guardada en un archivo y `{"confirm": true, "maxBatch": 10}`; cada disparo procesa un lote, respeta `scheduledAt` y los límites, y actualiza el estado, así que las siguientes ejecuciones retoman el resto de la cola sin repetir contactos. Alternativa: un job único a la hora del primer `scheduledAt`. Del cron se encargaría el MCP `automation`; este repo no toca el sistema.
+Otros módulos: `clients.rs` (fichas), `messages.rs` (mensajes por campos), `schedule.rs` (mensajes programados), `op.rs` (plazo y cancelación de cada operación).
 
 ## Auditoría cifrada (DPAPI)
 

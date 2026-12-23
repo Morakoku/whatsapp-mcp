@@ -135,7 +135,7 @@ La función es **pura**: no toca red, ni WhatsApp, ni disco. `now` y `random` se
 Pruebas:
 
 ```powershell
-node --testcampaign.test.js
+node --test tests/campaign.test.js
 ```
 
 ---
@@ -169,13 +169,17 @@ El servidor MCP tiene el prompt `reactivar_clientes` y la herramienta de solo le
 
 > La herramienta lee el estado desde `audit/campaign-state.json` (no lo escribe): para persistir envíos/campañas se usa el CLI `campaign.js --state ... --save-state`.
 
-Flujo:
+Flujo con el motor Rust:
 
-1. El agente llama `wa_campaign_plan` con los clientes (por ejemplo, extraídos de `waweb_list_chats`/`wa_read_chat`).
-2. Revisa con el usuario la cola y el copy.
-3. Solo si el usuario confirma, envía cada mensaje con `waweb_send_text` (`dryRun: true` primero, `confirm: true` después), respetando `scheduledAt` y la pausa entre envíos.
+1. El agente llama a `wa_campaign_plan` con los clientes y revisa contigo la cola y el copy. Un cliente puede llevar `photo` (ruta de la imagen): se envía con el texto como pie.
+2. `wa_campaign_send` con `dryRun: true` ensaya sin enviar. Con `confirm: true` empieza la campaña y devuelve un `campaignId`.
+3. Cada llamada envía un lote de 10 como máximo, respetando `scheduledAt`. Para seguir, repite con `campaignId`: nadie recibe el mensaje dos veces.
+4. `wa_campaign_control` la pausa, la reanuda o la cancela, incluso a mitad de un lote.
+5. `wa_campaign_report` da el resultado: enviados, omitidos y su motivo, dudosos y pendientes. Con `checkReplies: true` mira además quién respondió.
 
-**No habrá herramienta de envío masivo automático**: el planner nunca envía y cada mensaje real pasa por la confirmación existente de `waweb_send_text`/`wa_send_text` (con su cooldown y límite diario del servidor MCP).
+Justo antes de cada mensaje se vuelven a comprobar las reglas. Al cliente que ya no las cumple (pidió no recibir mensajes, está en cooldown…) se le omite y la campaña sigue; solo se detiene por algo que afecta a todos, como el horario de silencio. También comprueba en el chat que el cliente te escribió antes. Mientras espera su hora no bloquea otros envíos. Si `campaign-state.json` está dañado, no se envía nada.
+
+Con el motor Node, que no tiene `wa_campaign_send`, envía cada mensaje de la cola con `waweb_send_text` o `wa_send_text`.
 
 ---
 

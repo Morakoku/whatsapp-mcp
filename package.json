@@ -1,7 +1,7 @@
 {
   "name": "@morakoku/whatsapp-mcp",
-  "version": "0.1.1",
-  "description": "Asistente MCP para WhatsApp en Windows: lee chats y envia mensajes por la app de escritorio o WhatsApp Web en segundo plano.",
+  "version": "0.2.0",
+  "description": "Asistente MCP para WhatsApp en Windows: lee chats y envía mensajes por la app de escritorio o WhatsApp Web en segundo plano.",
   "license": "MIT",
   "author": "Veyra Soluciones",
   "homepage": "https://github.com/Morakoku/whatsapp-mcp",
@@ -38,6 +38,8 @@
     "wa-toolkit.js",
     "wa-config.example.json",
     "README.md",
+    "CHANGELOG.md",
+    "docs",
     "LICENSE"
   ],
   "keywords": ["mcp", "whatsapp", "windows", "automation", "ui-automation", "ai-agent"]

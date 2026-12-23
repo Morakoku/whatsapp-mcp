@@ -22,13 +22,17 @@ if (process.argv.includes('--no-send')) process.env.WA_NO_SEND = '1';
 
 
 const WA_PS1 = path.join(__dirname, 'wa.ps1');
-const AUDIT_DIR = path.join(__dirname, 'audit');
+// Instalado con npm/npx, la carpeta del paquete se borra al actualizar: los datos (lista de
+// «no contactar», límites, configuración) van a una carpeta fija del usuario.
+const DATA_ROOT = process.env.WA_ROOT
+  || (__dirname.split(path.sep).includes('node_modules') ? path.join(os.homedir(), '.whatsapp-mcp') : __dirname);
+const AUDIT_DIR = path.join(DATA_ROOT, 'audit');
 const STATE_FILE = path.join(AUDIT_DIR, 'wa-state.json');
 const CLIENTS_FILE = path.join(AUDIT_DIR, 'wa-clients.json');
 const OPTOUT_FILE = path.join(AUDIT_DIR, 'wa-optout.json');
-const CONFIG_FILE = path.join(__dirname, 'wa-config.json');
-const MEDIA_DIR = path.join(__dirname, 'media');
-const SERVER = { name: 'whatsapp-mcp', version: '0.1.1' };
+const CONFIG_FILE = path.join(DATA_ROOT, 'wa-config.json');
+const MEDIA_DIR = path.join(DATA_ROOT, 'media');
+const SERVER = { name: 'whatsapp-mcp', version: require('./package.json').version };
 
 const DEFAULTS = {
   allowlist: [],                 // vacía = permitir cualquier contacto

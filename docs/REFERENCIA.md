@@ -4,21 +4,15 @@
 
 ## Motores y canales
 
-El **canal de distribución** es el servidor MCP estándar (stdio) del paquete npm: `mcp-server.js` + `lib.js` (Node.js 18+). Habla MCP normal, así que funciona igual en cualquier cliente (OpenCode, Claude Code/Desktop, Codex, Cursor…).
-
-El **motor Rust** (`rust/`) es un port completo y **opcional**, pensado para desarrollo local en Windows (binario único y más rápido). **No es el canal de distribución**: no se publica en npm.
+El motor principal es `whatsapp-mcp.exe`, escrito en Rust (`rust/`): ahí llegan todas las novedades. El servidor de Node.js (`mcp-server.js`) se mantiene por compatibilidad y solo recibe correcciones de seguridad. Los dos hablan MCP estándar por stdio y comparten `wa-config.json` y `audit/`.
 
 ```
 Canales
-  App de escritorio (UI Automation, roba foco)  ── wa_*     ── wa.ps1   (requiere Windows)
+  App de escritorio (UI Automation, roba foco)  ── wa_*     ── nativo o wa.ps1
   WhatsApp Web en segundo plano (CDP)           ── waweb_*  ── CLI browse
-
-Motores
-  JS    raíz   = servidor que se distribuye  (mcp-server.js → wa-toolkit.js)
-  Rust  rust/  = motor opcional de desarrollo (main.rs → mcp.rs → dispatch.rs → runners.rs)
 ```
 
-Detalle del port y de los módulos Rust: [rust/README.md](../rust/README.md).
+Detalle de los módulos: [rust/README.md](../rust/README.md).
 
 ## Qué hace
 
@@ -31,33 +25,45 @@ Expone WhatsApp como herramientas MCP para que cualquier agente pueda leer chats
 
 ## Herramientas
 
-**Modo app (`wa_*`):**
+La lista viva, con todos los parámetros, la da `tools/list`. «Envía» significa que exige `dryRun: true` o `confirm: true`. Las marcadas con ◆ también están en el motor Node.
 
-| Herramienta | Parámetros | Tipo |
-|---|---|---|
-| `wa_help` | — | Tutorial |
-| `wa_status` | — | Diagnóstico (app + navegador) |
-| `wa_open_app` | — | Abre la app |
-| `wa_list_chats` | `limit`, `offset` | Solo lectura |
-| `wa_search_chats` | `to` | Solo lectura |
-| `wa_open_chat` | `to` | Abre y verifica destinatario |
-| `wa_read_chat` | `to`, `last` (1-50) | Solo lectura |
-| `wa_send_text` | `to`, `text`, `dryRun`, `confirm`, `idempotencyKey` | Destructiva (envía) |
-| `wa_send_file` | `to`, `path`, `caption`, `dryRun`, `confirm`, `idempotencyKey` | Destructiva (envía) |
-| `wa_optout_add` | `contact` | Apunta a quien pidió no recibir mensajes |
-| `wa_optout_list` | — | Solo lectura |
-| `wa_campaign_plan` | `clients[]`, `template`, `variants`, `cooldownDays`, `maxPerDay`, `minGapSeconds`, `maxGapSeconds`, `quietHours` | Planifica campañas (no envía) |
+**Leer**
 
-**Modo navegador (`waweb_*`, segundo plano):**
+| Herramienta | Para qué |
+|---|---|
+| `wa_status` ◆, `wa_diagnose` | Estado de la app; diagnóstico completo, paso a paso y sin enviar |
+| `wa_list_chats` ◆, `wa_search_chats` ◆, `wa_contact_lookup` | Listar y buscar chats |
+| `wa_read_chat` ◆ | Leer un chat. `sinceLast: true` devuelve solo lo nuevo |
+| `wa_unread_summary`, `wa_search_in_chat`, `wa_group_info` | No leídos, buscar en un chat, datos de un grupo |
+| `wa_message_status` | Si un mensaje se envió, llegó o se leyó |
+| `wa_transcribe` | Pasa a texto una nota de voz ya descargada (requiere [`transcribe`](#configuración)) |
+| `waweb_read_chat` ◆ | Leer en segundo plano; admite `since` y `until` (AAAA-MM-DD) |
+| `waweb_unanswered` | Clientes que llevan `days` días esperando respuesta |
+| `waweb_status` ◆, `waweb_list_chats` ◆, `waweb_search_messages` ◆ | Estado, chats y búsqueda en segundo plano |
 
-| Herramienta | Parámetros | Tipo |
-|---|---|---|
-| `waweb_open` | — | Abre/reutiliza la pestaña |
-| `waweb_list_chats` | — | Solo lectura |
-| `waweb_read_chat` | `to`, `last` (1-50) | Solo lectura |
-| `waweb_send_text` | `to`, `text`, `dryRun`, `confirm`, `idempotencyKey` | Destructiva (envía) |
+**Escribir**
 
-**Catálogo completo (motor Rust, 43 herramientas):** además incluye `wa_metrics`, `wa_reply`, `wa_forward`, `wa_delete_message`, `wa_search_in_chat`, `wa_download_media`, `wa_mark_read`, `wa_group_info`, `wa_copy_generate`, `wa_export_chat`, `wa_contact_lookup`, `wa_templates_save/list`, `wa_config_get/set`, `wa_audit_tail`, `wa_idem_clear`, `wa_health`, `wa_unread_summary`, `wa_campaign_apply` y las `waweb_*` (`status`, `search_messages`, `send_file`, `reply`, `mark_read`, `download_media`, `export_contacts`). Lista viva con `wa_help`.
+| Herramienta | Para qué |
+|---|---|
+| `wa_send_text` ◆, `wa_send_file` ◆, `waweb_send_text` ◆, `waweb_send_file` ◆ | Envía texto o archivo |
+| `wa_reply`, `wa_forward`, `waweb_reply` ◆ | Envía citando o reenviando. En las dos primeras, `match` elige el mensaje |
+| `wa_delete_message` | Borra tu mensaje que contenga `match`. Exige `confirmDelete: true`; `dryRun` dice qué borraría y de quién es |
+| `wa_schedule_add`, `wa_schedule_list`, `wa_schedule_cancel` | Mensajes programados. Salen solo si el programa sigue abierto a esa hora |
+
+**Clientes y campañas** (ver [CAMPANAS.md](CAMPANAS.md))
+
+| Herramienta | Para qué |
+|---|---|
+| `wa_client_save`, `wa_client_list` | Fichas con número, etiquetas y nota. Unen nombre y número al aplicar las reglas |
+| `wa_optout_add` ◆, `wa_optout_list` ◆, `wa_optout_remove` ◆ | Lista de «no contactar». Quitar a alguien exige `confirm: true` |
+| `wa_campaign_plan` ◆, `wa_campaign_send`, `wa_campaign_control`, `wa_campaign_report`, `wa_campaign_apply` | Planificar, enviar, pausar y revisar campañas |
+| `wa_templates_save`, `wa_templates_list`, `wa_copy_generate` | Plantillas y borradores |
+
+**Otras**: `wa_help` ◆, `wa_open_app` ◆, `wa_open_chat` ◆, `wa_mark_read`, `wa_download_media`, `wa_export_chat`, `wa_config_get`, `wa_config_set`, `wa_audit_tail`, `wa_idem_clear`, `wa_health`, `wa_metrics`, `wa_ui_snapshot`, `waweb_open` ◆, `waweb_mark_read` ◆, `waweb_download_media` ◆, `waweb_export_contacts` ◆.
+
+**Si WhatsApp cambia su pantalla:** `wa_ui_snapshot` guarda la estructura de la ventana (sin mensajes ni nombres) y, la próxima vez, dice qué piezas faltan. Guarda una con `save: true` cuando todo funcione.
+
+**«[pudo enviarse]»:** el envío se cortó o no se pudo comprobar. Cuenta como enviado y no se reintenta por otra vía; mira el chat antes de repetirlo.
 
 **Seguridad de envío:** un envío real exige `confirm: true` (o `dryRun: true` para revisar sin enviar). Además hay cooldown por contacto, límite diario, espera mínima entre envíos, lista blanca opcional y bitácora en `audit/`.
 
@@ -67,13 +73,7 @@ Expone WhatsApp como herramientas MCP para que cualquier agente pueda leer chats
 
 ## Clientes
 
-El servidor habla MCP estándar por **stdio**, así que el mismo comando sirve en cualquier cliente:
-
-```powershell
-npx -y @morakoku/whatsapp-mcp
-```
-
-Si el paquete aún no está publicado en npm, clona el repo y usa `node mcp-server.js` (misma configuración, cambiando `command`/`args`). Solo cambia **dónde** se declara el servidor en cada cliente:
+El servidor habla MCP estándar por **stdio**, así que el mismo comando sirve en cualquier cliente: la ruta de `whatsapp-mcp.exe`, sin argumentos. Solo cambia **dónde** se declara:
 
 | Cliente | Archivo / comando |
 |---|---|
@@ -90,7 +90,7 @@ Si el paquete aún no está publicado en npm, clona el repo y usa `node mcp-serv
   "mcp": {
     "whatsapp-mcp": {
       "type": "local",
-      "command": ["npx", "-y", "@morakoku/whatsapp-mcp"],
+      "command": ["C:\\whatsapp-mcp\\whatsapp-mcp.exe"],
       "enabled": true
     }
   }
@@ -100,7 +100,7 @@ Si el paquete aún no está publicado en npm, clona el repo y usa `node mcp-serv
 **Claude Code** (terminal):
 
 ```powershell
-claude mcp add whatsapp-mcp -- npx -y @morakoku/whatsapp-mcp
+claude mcp add whatsapp-mcp -- C:\whatsapp-mcp\whatsapp-mcp.exe
 ```
 
 o en `.mcp.json`:
@@ -109,8 +109,7 @@ o en `.mcp.json`:
 {
   "mcpServers": {
     "whatsapp-mcp": {
-      "command": "npx",
-      "args": ["-y", "@morakoku/whatsapp-mcp"]
+      "command": "C:\\whatsapp-mcp\\whatsapp-mcp.exe"
     }
   }
 }
@@ -122,8 +121,7 @@ o en `.mcp.json`:
 {
   "mcpServers": {
     "whatsapp-mcp": {
-      "command": "npx",
-      "args": ["-y", "@morakoku/whatsapp-mcp"]
+      "command": "C:\\whatsapp-mcp\\whatsapp-mcp.exe"
     }
   }
 }
@@ -133,8 +131,7 @@ o en `.mcp.json`:
 
 ```toml
 [mcp_servers.whatsapp-mcp]
-command = "npx"
-args = ["-y", "@morakoku/whatsapp-mcp"]
+command = 'C:\whatsapp-mcp\whatsapp-mcp.exe'
 ```
 
 **Cursor** (`.cursor/mcp.json`):
@@ -143,84 +140,45 @@ args = ["-y", "@morakoku/whatsapp-mcp"]
 {
   "mcpServers": {
     "whatsapp-mcp": {
-      "command": "npx",
-      "args": ["-y", "@morakoku/whatsapp-mcp"]
+      "command": "C:\\whatsapp-mcp\\whatsapp-mcp.exe"
     }
   }
 }
 ```
 
-Notas:
-- Durante la beta el paquete se publica con el tag `beta`: si `latest` aún no existe, usa `@morakoku/whatsapp-mcp@beta` (`npx -y @morakoku/whatsapp-mcp@beta`).
-- En Windows, si `npx` no arranca desde el cliente, usa `cmd /c npx -y @morakoku/whatsapp-mcp` o la ruta completa a `npx.cmd`.
-- `wa-config.json` se lee del directorio de trabajo del servidor; si tu cliente permite `cwd`, apunta a la carpeta donde tengas tu configuración (y `audit/`).
-- Para usar el motor Rust opcional en desarrollo, registra el `.exe` con `cwd` = raíz del repo (ver [Instalación](#instalación)).
+Nota: `wa-config.json` y `audit/` viven junto a `wa.ps1`, que va al lado del `.exe` (o en la raíz del repo si lo compilas). `WA_ROOT` permite indicar otra carpeta, que debe contener también `wa.ps1`.
 
 ## Configuración
 
 Copia `wa-config.example.json` como `wa-config.json` (queda ignorado por git) para ajustar:
 
 - `allowlist`: contactos permitidos (vacía = todos)
-- `allowedRoots`: raíces permitidas para archivos a enviar (vacío = cualquiera salvo UNC)
-- `cooldownHoursPerContact` / `dailyLimitPerContact`: reglas anti-spam
+- `allowedRoots`: carpetas desde las que se pueden enviar archivos. Vacío = Documentos, Escritorio, Descargas, Imágenes, Videos, Música y `media/`; `["*"]` = cualquiera. Las rutas de red siguen bloqueadas
+- `cooldownHoursPerContact`: horas entre envíos al mismo contacto (0 = conversación normal; responder citando no espera)
+- `dailyLimitPerContact`, `minSendIntervalMs`: tope diario por contacto y pausa entre envíos
 - `quietHours`: horario de silencio (opcional)
-- `timeouts`: límites de tiempo por herramienta
-- `audit`: tamaño y rotación de la bitácora
-- `privacyMode`: enmascara números en la auditoría
+- `timeouts`: límites de tiempo por canal
+- `audit`: tamaño, rotación y cifrado (`encrypt`) de la bitácora. Si el cifrado falla, avisa
+- `exports`: `encrypt` cifra los chats exportados con tu cuenta de Windows (se abren con `whatsapp-mcp.exe --decrypt-export <archivo>`); `keepDays` borra los que pasen de esos días (0 = nunca)
+- `transcribe`: programa local para notas de voz y sus argumentos; `{file}` es el audio. Ejemplo: `["C:\\whisper\\whisper-cli.exe", "-l", "es", "-f", "{file}"]`
+- `privacyMode`: la bitácora no guarda nombres, textos ni números completos
+- `readOnly`: solo lectura; desaparecen las herramientas que envían, borran o cambian algo
+
+Los cambios valen al momento, sin reiniciar. El agente no puede cambiar las reglas de envío con `wa_config_set`: edita el archivo tú. Si aun así quieres permitírselo, arranca el servidor con `WA_ALLOW_CONFIG=1`.
+
+Variables de entorno: `WA_NO_SEND=1` (o `--no-send`) bloquea envíos y borrados reales; `WA_READ_ONLY=1` (o `--read-only`) equivale a `readOnly`; `WA_FORCE_PS=1` usa siempre PowerShell.
 
 ## Requisitos
 
-- **Node.js 18+** para el servidor npm/npx (canal de distribución). Alternativa: el `.exe` del motor Rust opcional.
-- **Windows 10/11** para el modo app (UI Automation + PowerShell), con la app de WhatsApp de escritorio vinculada.
-- **Navegador soportado + CLI `browse`** para el modo navegador (`waweb_*`); puede usarse en Windows, macOS o Linux donde `browse` funcione.
-- PowerShell 5.1+ (viene con Windows; solo para el modo app).
-- **Rust 1.89+ solo si quieres compilar el motor opcional** (`rust/`).
+- **Windows 10/11** con la app de WhatsApp de escritorio vinculada, para las herramientas `wa_*`.
+- **Navegador soportado y CLI `browse`**, solo para las `waweb_*`.
+- **Rust 1.89+**, solo para compilarlo. **Node.js 18+**, solo para el servidor de Node.
 
 ## Instalación
 
-**Opción A - npm/npx (canal de distribución):**
+La instalación normal está en el [README](../README.md#instalación): descargar el zip y registrar el `.exe`.
 
-```powershell
-npx -y @morakoku/whatsapp-mcp
-```
-
-Regístralo en tu cliente como se explica en [Clientes](#clientes). Si el paquete todavía no está publicado, usa la opción B.
-
-**Opción B - desde el repo:**
-
-```powershell
-git clone https://github.com/Morakoku/whatsapp-mcp.git
-cd whatsapp-mcp
-node mcp-server.js
-```
-
-Y en tu cliente (ejemplo con el formato `mcpServers` de Claude/Cursor):
-
-```json
-{
-  "mcpServers": {
-    "whatsapp-mcp": {
-      "command": "node",
-      "args": ["C:\\ruta\\al\\repo\\mcp-server.js"]
-    }
-  }
-}
-```
-
-**Motor Rust opcional (desarrollo local en Windows):**
-
-1. Compílalo (o usa el binario ya compilado):
-   ```powershell
-   cargo build --release --manifest-path rust/Cargo.toml
-   ```
-2. Regístralo en tu cliente (ejemplo OpenCode, `opencode.json`). **Importante: el `cwd` debe ser la raíz del repo** (ahí viven `wa.ps1`, `wa-config.json` y `audit/`):
-   ```json
-   "whatsapp-mcp": {
-     "type": "local",
-     "command": ["C:\\ruta\\al\\repo\\rust\\target\\release\\whatsapp-mcp.exe"],
-     "cwd": "C:\\ruta\\al\\repo"
-   }
-   ```
+**Con Node.js:** clona el repo y registra `node C:\ruta\al\repo\mcp-server.js`. El paquete npm `@morakoku/whatsapp-mcp` está preparado, pero todavía no publicado; instalado así, guarda sus datos en `%USERPROFILE%\.whatsapp-mcp`.
 
 ## Buenos usos
 
@@ -232,14 +190,14 @@ Y en tu cliente (ejemplo con el formato `mcpServers` de Claude/Cursor):
 
 ## Cómo está hecho
 
-- `mcp-server.js` - **servidor MCP que se distribuye por npm** (stdio), con esquemas estrictos, anotaciones, validación, límite de frecuencia y bitácora.
-- `rust/` - **motor opcional de desarrollo** en Rust: port completo del servidor. Ver [rust/README.md](../rust/README.md).
+- `rust/` - **motor principal**. Ver [rust/README.md](../rust/README.md).
+- `mcp-server.js` - servidor de Node.js; solo recibe correcciones de seguridad.
 - `wa.ps1` - control de la app de escritorio por UI Automation (PowerShell).
 - `wa-toolkit.js` - utilidades para WhatsApp Web en el navegador (IndexedDB/DOM).
 - `lib.js` - utilidades puras con pruebas unitarias.
 - `campaign.js` - planificador de campañas de reactivación. Ver [CAMPANAS.md](CAMPANAS.md).
 - `i18n.js` - etiquetas ES/EN de la interfaz de WhatsApp y detección de idioma.
-- `tests/` - pruebas (`node --test`).
+- `tests/` - pruebas (`node --test`) y `tests/simulador/`: una ventana que imita a WhatsApp, contra la que se prueban en Windows `wa.ps1` y el `.exe` reales.
 
 ## Límites conocidos
 
@@ -252,7 +210,7 @@ Y en tu cliente (ejemplo con el formato `mcpServers` de Claude/Cursor):
 - **«Ventana de WhatsApp no encontrada»** - abre la app con `wa_open_app` (o a mano) y reintenta.
 - **«No se encontró el chat X con ese nombre exacto»** - búscalo con `wa_search_chats` y usa su nombre completo tal como aparece.
 - **«El chat abierto no parece ser X»** - WhatsApp no llegó a mostrar ese chat; no se envió nada. Reintenta sin usar el teclado ni el mouse.
-- **«No se envía nada: wa-config.json ilegible»** (o `wa-optout.json`) - corrige el archivo que indica el error y reinicia el servidor.
+- **«No se envía nada: wa-config.json ilegible»** (o `wa-optout.json`) - corrige el archivo que indica el error.
 - **«No se encontró la caja de mensaje»** - cierra modales/ventanas emergentes de WhatsApp y reintenta.
 - **«CLI browse no encontrado»** - instala `browse` o define `BROWSE_BIN` con su ruta; el modo navegador no funciona sin él.
 - **La ventana no recibe foco** - evita usar el mouse/teclado mientras el MCP opera la app.
@@ -262,10 +220,7 @@ Y en tu cliente (ejemplo con el formato `mcpServers` de Claude/Cursor):
 
 El tablero público es la página de issues: https://github.com/Morakoku/whatsapp-mcp/issues. Los pendientes principales:
 
-- **Canal navegador:** envío de archivos por WhatsApp Web y descarga de media.
-- **App de escritorio:** búsqueda dentro de chats y paginación de historial.
-- **Compatibilidad:** i18n de la interfaz y uso del servidor en macOS/Linux (el modo app seguirá siendo Windows).
-- **Publicación:** paquete npm/npx como canal principal, `.mcpb`, GitHub Pages y video tutorial.
-- **Calidad y documentación:** fixtures de paridad JS↔Rust y GIF demo.
+- **Compatibilidad:** probar con más idiomas y versiones de WhatsApp.
+- **Publicación:** npm, `.mcpb` y firma del `.exe`.
 
 ¿Quieres ayudar? Busca un «good first issue» (hay propuestas en [IDEAS-CONTRIBUCION.md](IDEAS-CONTRIBUCION.md)) o comenta en un issue.

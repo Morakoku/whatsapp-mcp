@@ -11,7 +11,7 @@
    - Evita incluir números de teléfono, mensajes privados o capturas con datos de clientes.
 2. **Sugerir una mejora** - abre un issue contando tu caso de uso; las ideas con contexto real tienen prioridad.
 3. **Enviar un pull request**:
-   - Mantén el estilo: Node CommonJS en `mcp-server.js`, PowerShell 5.1 en `wa.ps1` y Rust estable en `rust/` (motor opcional de desarrollo).
+   - Mantén el estilo: Node CommonJS en `mcp-server.js`, PowerShell 5.1 en `wa.ps1` y Rust estable en `rust/` (motor principal: lo nuevo va aquí).
    - No rompas la compatibilidad de las herramientas existentes (nombre, parámetros).
    - Actualiza `README.md` / `AUDIT-MCP-BEST-PRACTICES.md` si cambias la superficie MCP.
    - Verifica antes de enviar:

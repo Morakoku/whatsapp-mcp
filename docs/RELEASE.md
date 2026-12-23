@@ -5,12 +5,8 @@ Cómo cortar una versión de whatsapp-mcp y cómo verificar lo publicado.
 ## 1. Preparar la versión
 
 1. Parte de `master` con el CI en verde (`git pull`).
-2. Sube la misma versión en todos los manifiestos que existan en el repo:
-   - `package.json` (`version`)
-   - `rust/Cargo.toml` (`version` del paquete)
-   - `mcpb/manifest.json` (`version`)
-   - `server.json` (`version`)
-3. (Opcional, recomendado) Añade la entrada en `CHANGELOG.md`.
+2. Sube la misma versión en `package.json` y `rust/Cargo.toml` (y compila, para que se actualice `rust/Cargo.lock`).
+3. Pasa «[Sin publicar]» a la versión en `CHANGELOG.md`.
 4. Comprueba que compila y pasa las pruebas:
 
 ```powershell
@@ -29,17 +25,17 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-El tag debe ser `vX.Y.Z` y coincidir con `version` de `package.json`: el workflow
+El tag debe ser `vX.Y.Z` y coincidir con `version` de `package.json` y `rust/Cargo.toml`: el workflow
 `Release` aborta si no coinciden.
 
 ## 3. Qué hace el workflow
 
 Al empujar el tag, `.github/workflows/release.yml` (en `windows-latest`):
 
-1. Compila el motor Rust en release (`cargo build --release --manifest-path rust/Cargo.toml`).
-2. Calcula el SHA256 de `whatsapp-mcp.exe` y genera `SHA256SUMS.txt`.
-3. Crea la GitHub Release del tag adjuntando el `.exe` y `SHA256SUMS.txt`
-   (usa `GITHUB_TOKEN` con permiso `contents: write`).
+1. Compila el motor Rust.
+2. Crea `whatsapp-mcp-windows.zip` (el `.exe`, `wa.ps1` y el ejemplo de configuración), comprueba que arranca y genera `SHA256SUMS.txt`.
+3. Crea la GitHub Release con esos archivos y el `.exe` suelto. Las versiones 0.x salen marcadas como beta.
+4. Publica en npm **solo si existe el secreto `NPM_TOKEN`**. Para activarlo: entra en npmjs.com con la cuenta dueña de `@morakoku`, crea un token de publicación limitado a ese paquete y guárdalo tú en GitHub → Settings → Secrets and variables → Actions con ese nombre.
 
 Si se re-ejecuta el workflow, sube de nuevo los assets con `--clobber` en vez de fallar.
 
