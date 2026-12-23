@@ -1473,6 +1473,7 @@ impl WaApp {
     /// necesita están presentes y cuántos elementos hay de cada tipo.
     pub fn snapshot(&self) -> Result<String, String> {
         let win = self.window()?;
+        self.clear_filter(&win);
         let mut kinds = std::collections::BTreeMap::new();
         for e in self.all_descendants(&win, 30, 3000) {
             if let Ok(ct) = e.get_control_type() {
